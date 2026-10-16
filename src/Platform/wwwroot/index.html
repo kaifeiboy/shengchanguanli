@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
 <meta charset="UTF-8" />
-<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover, interactive-widget=resizes-content" />
 <title>打标首件比对</title>
 <script src="jsqr.js?v=3"></script>
 <script src="quagga.min.js?v=2"></script>
@@ -13,11 +13,18 @@
     --card:#ffffff; --line:#e2e8f0; --pri:#2c6feb;
     --ok:#16a34a; --warn:#d97706; --bad:#dc2626;
     --radius:14px;
+    /* 视口高与键盘抬升的初值。必须给初值：.overlay 高度改用 var(--vvh) 后，
+       JS 尚未执行时若无初值会解析为 0，遮罩会整体塌陷。 */
+    --vvh:100dvh; --kb-safe:0px;
     --ele1:0 2px 8px rgba(0,0,0,.08), 0 1px 2px rgba(0,0,0,.04);
     --ele2:0 4px 16px rgba(44,111,235,.15), 0 2px 4px rgba(44,111,235,.08);
   }
   *{box-sizing:border-box;-webkit-tap-highlight-color:transparent;touch-action:manipulation;}
-  canvas{touch-action:none;}
+  /* 展示型画布（比对结果·已标示照片 / 命中图块）必须允许上下滑动滚动页面：
+     原为全局 canvas{touch-action:none}，手指落在画布上时浏览器不接管滚动手势，
+     导致内容超屏却滑不动（2026-10-07 修复）。仅交互型画布保留 none，避免与拖拽画框冲突。*/
+  canvas{touch-action:pan-y;}
+  #itOcrCanvas,#dhAnnoCanvas{touch-action:none;}
   html,body{margin:0;padding:0;background:var(--bg);color:var(--txt);overscroll-behavior-x:none;
     font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"PingFang SC","Microsoft YaHei",sans-serif;}
   body{min-height:100vh;background-image:radial-gradient(ellipse at 50% 0%, rgba(44,111,235,.04) 0%, transparent 60%);}
@@ -96,7 +103,7 @@
   .dh-dd-btn:active{background:#eef2f7;}
   .dh-dd-list{position:absolute;left:0;right:0;top:calc(100% + 4px);z-index:60;
     background:#fff;border:1px solid var(--line);border-radius:12px;
-    max-height:220px;overflow:auto;box-shadow:0 8px 24px rgba(15,23,42,.12);}
+    max-height:min(220px,calc(var(--vvh,100dvh) - 150px));overflow:auto;box-shadow:0 8px 24px rgba(15,23,42,.12);}
   .dh-dd-item{padding:11px 14px;font-size:14.5px;color:var(--txt);cursor:pointer;
     border-bottom:1px solid #f1f5f9;}
   .dh-dd-item:last-child{border-bottom:none;}
@@ -112,7 +119,7 @@
   .up-card .big{font-size:28px;}
   .up-card b{color:var(--txt);font-size:14px;font-weight:700;}
 
-  .list{max-height:52vh;overflow:auto;margin-top:4px;}
+  .list{max-height:52vh;overflow-y:auto;-webkit-overflow-scrolling:touch;margin-top:4px;}
   .item{display:flex;align-items:center;gap:12px;padding:12px;border-radius:12px;
     background:#fff;border:1px solid var(--line);margin-bottom:10px;cursor:pointer;transition:.18s;}
   .item:active{transform:scale(.99);border-color:var(--pri);background:#f5f8ff;}
@@ -125,6 +132,7 @@
   .tag.lan{background:rgba(37,99,235,.12);color:var(--pri);}
   .tag.ext{background:rgba(37,99,235,.10);color:var(--pri);}
   .empty{color:var(--sub);font-size:13px;text-align:center;padding:18px 0;}
+  #dhQResult{margin-top:12px;max-height:calc(var(--vvh,100dvh) - 240px);overflow-y:auto;-webkit-overflow-scrolling:touch;}
   .meta-line{font-size:12.5px;color:var(--sub);margin:2px 0;}
   .meta-line b{color:var(--txt);}
 
@@ -138,15 +146,66 @@
   footer{text-align:center;color:var(--sub);font-size:11px;margin-top:10px;}
 
   /* 选图纸 底部弹层 */
-  .overlay{position:fixed;inset:0;background:rgba(15,23,42,.45);z-index:50;opacity:0;visibility:hidden;transition:.25s;}
+  .overlay{position:fixed;left:0;right:0;top:0;height:var(--vvh,100%);background:rgba(15,23,42,.45);
+    z-index:50;opacity:0;visibility:hidden;transition:.25s;}
   .overlay.show{opacity:1;visibility:visible;}
-  .sheet{position:fixed;left:0;right:0;bottom:0;z-index:60;background:#fff;border-radius:18px 18px 0 0;
+  .sheet{position:fixed;left:0;right:0;bottom:var(--kb-safe,0px);z-index:200;background:#fff;border-radius:18px 18px 0 0;
     padding:16px 16px calc(16px + env(safe-area-inset-bottom));transform:translateY(100%);transition:transform .28s ease;
-    max-width:540px;margin:0 auto;box-shadow:0 -4px 20px rgba(0,0,0,.12);}
-  .sheet.show{transform:translateY(0);}
-  .sheet-head{display:flex;align-items:center;gap:10px;margin-bottom:12px;}
+    max-width:540px;margin:0 auto;box-shadow:0 -4px 20px rgba(0,0,0,.12);
+    display:flex;flex-direction:column;max-height:var(--vvh,100dvh);overflow:hidden;}
+  /* 【2026-10-15 修复·隐藏态失效】原来隐藏全靠 transform:translateY(100%)，
+     位移量＝弹层自身高度；而 bottom: var(--kb-safe) 会把整个弹层上抬，
+     一旦 --kb-safe > 弹层高度，隐藏位移量就不够，弹层会整块露在屏幕上
+     （实测 kb-safe=336px 时「管理」弹层露出 336px，首页底部直接可见）。
+     纯 CSS 兜底：translateY 写到 200vh，无论 bottom 被抬多少都在屏幕外，
+     不依赖任何 JS 变量；JS 侧 --kb-hidden 作为附加保险。 */
+  .sheet:not(.show){transform:translateY(200vh);visibility:hidden;pointer-events:none;}
+  .sheet.show{transform:translateY(0);visibility:visible;pointer-events:auto;}
+  /* 【2026-10-15 消除缝隙】键盘可见时：sheet 的 padding-bottom（16px + env(safe-area-inset-bottom)）
+     会在输入框底边与键盘顶边之间凭空留出一整条空白（实测 16px，安全区再叠加）。
+     键盘弹起时底部区域已被键盘占据，safe-area 由键盘接管，故必须归零。
+     键盘收起时恢复原 padding，保持底部视觉留白。 */
+  /* 【2026-10-15 消除缝隙·最终方案】
+     键盘弹起时输入框必然处于聚焦态，故用纯 CSS :focus-within 判定，
+     **不再依赖 JS 的键盘高度测量**——这是跨浏览器一致性的关键：
+     各内核对 visualViewport/innerHeight 的收缩行为差异极大，任何 JS 判定都可能失效，
+     一旦失效 padding 就回落成 16px，缝隙「看起来和修改前一样」。
+     :focus-within 是浏览器原生选择器，行为确定，Chrome/Safari/Firefox/Edge 全支持。
+     两者取「或」：任一命中即清零 padding。
+     ① html.kb-open —— JS 判定键盘确实可见（几何/视口测量成功）；
+     ② .sheet.show:focus-within —— 纯 CSS 兜底，JS 测量全失效时仍生效（各内核差异大，必须有这一层）。
+     ② 必须限定为触摸设备：桌面无软键盘，本就不存在缝隙，若也清零会让输入框紧贴屏幕底部。
+     ③ .sheet.kb-open —— 类直接挂在弹层上时的兼容写法。
+     桌面无软键盘时不满足 ①②，仍保留 16px 视觉留白。 */
+  .sheet.kb-open,.sheet.show.kb-open{padding-bottom:0;}
+  html.kb-open .sheet.show{padding-bottom:0;}
+  @media (hover:none) and (pointer:coarse){
+    .sheet.show:focus-within{padding-bottom:0;}
+  }
+  .sheet-head{display:flex;align-items:center;gap:10px;margin-bottom:12px;flex:none;}
   .sheet-head .s-title{font-size:16px;font-weight:800;flex:1;}
   .sheet-head .s-close{font-size:20px;color:var(--sub);cursor:pointer;padding:4px 8px;}
+  /* 【2026-10-15 v3】搜索区固定钉底：输入框始终在弹层最底部＝键盘上沿，
+     屏幕位置恒定、不再随结果条数上下漂移；列表占剩余空间并独立滚动。
+     注：原「说明文字条 + 输入框」两层已合并为下方 .s-search 单行，输入框整体上移。 */
+  .sheet .list{flex:1 1 auto;min-height:96px;
+    max-height:min(56vh,calc(var(--vvh,100dvh) - 168px));
+    overflow-y:auto;-webkit-overflow-scrolling:touch;overscroll-behavior:contain;}
+  /* 搜索行：放大镜图标 + 输入框。图标用内联 SVG 作 background-image，
+     不依赖 emoji/字体，各端渲染一致；纯 CSS，JS 无需改动。 */
+  .sheet .s-search{position:relative;flex:none;margin-top:10px;}
+  .sheet .s-search .s-ico{position:absolute;left:13px;top:50%;transform:translateY(-50%);
+    width:17px;height:17px;pointer-events:none;opacity:.62;
+    background:no-repeat center/contain url("data:image/svg+xml;charset=utf8,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%230f172a' stroke-width='2.6' stroke-linecap='round'%3E%3Ccircle cx='11' cy='11' r='7'/%3E%3Cline x1='16.2' y1='16.2' x2='21' y2='21'/%3E%3C/svg%3E");}
+  .sheet .s-search input[type=text]{width:100%;padding-left:40px;}
+  /* 【2026-10-15】搜索框重点突出：2px 深色边框 + 加粗文字 + 深色键入内容。
+     原 .sheet .fld 深色提示条样式已随该标签一起移除（弹层内不再有 .fld 元素，
+     其它模块的 .fld 走全局样式，未受影响）。 */
+  .sheet input[type=text]{flex:none;border:2px solid #0f172a;background:#f8fafc;
+    font-size:16px;font-weight:700;color:#0f172a;letter-spacing:.4px;
+    box-shadow:0 2px 6px rgba(15,23,42,.10);}
+  .sheet input[type=text]:focus{border-color:#1d4ed8;background:#fff;
+    box-shadow:0 0 0 3px rgba(29,78,216,.18);}
 
   /* 更多 右侧滑入面板 */
   .drawer{position:fixed;top:0;right:0;bottom:0;z-index:60;width:84%;max-width:360px;background:#fff;
@@ -497,6 +556,7 @@
     <span class="back" id="pageBack" style="display:none;">←</span>
     <h1 id="pageTitle" style="margin:0;font-size:17px;font-weight:700;">生产管理</h1>
     <div class="more-btn" id="btnMore">⋯</div>
+    <div class="more-btn" id="btnMoreModule" style="display:none">⋯</div>
   </div>
 
   <!-- 模块内容区 -->
@@ -512,9 +572,15 @@
     <div class="s-title">选择图纸</div>
     <div class="s-close" id="sheetClose">✕</div>
   </div>
-  <label class="fld">输入关键字模糊匹配型号，或点下方列表手动选择</label>
-  <input type="text" id="pickerSearch" placeholder="如 4K3GR / HYXC / 日立" />
+  <!-- 【2026-10-15 v3】结果列表在上、搜索区固定钉底：输入框紧贴键盘上沿，位置恒定不随结果数漂移 -->
   <div class="list" id="pickerList"></div>
+  <!-- 【2026-10-15】移除深色提示条（原 .fld 标签），改为输入框内嵌放大镜图标：
+       省掉一整行高度，输入框上移贴近列表；语义由 placeholder 承载。
+       .fld 是全局类（不良履历/库存等模块仍在用），故此处只删除本弹层的这一个标签。 -->
+  <div class="s-search">
+    <span class="s-ico" aria-hidden="true"></span>
+    <input type="text" id="pickerSearch" placeholder="输入关键字模糊匹配型号，如 4K3GR / HYXC / 日立" autocomplete="off" />
+  </div>
 </div>
 
 <!-- 管理 次级菜单 底部弹层 -->
@@ -538,9 +604,19 @@
   <div class="menu-list" id="menuList">
     <div class="menu-item" data-act="addr"><span class="mi-ic">🔗</span>访问地址</div>
     <div class="menu-item" data-act="about"><span class="mi-ic">ℹ️</span>关于</div>
-    <div class="menu-item" data-act="unbindauth"><span class="mi-ic">🔑</span>解绑账号</div>
   </div>
   <div class="menu-body hide" id="menuBody"></div>
+</div>
+
+<!-- 模块级"更多"收纳（底部弹层，仅 opt-in 模块在顶栏右上角显示，按钮坐标同平台"更多"） -->
+<div class="overlay" id="modMoreOverlay"></div>
+<div class="sheet" id="modMoreSheet">
+  <div class="sheet-head">
+    <div class="s-title">更多</div>
+    <div class="s-close" id="modMoreClose">✕</div>
+  </div>
+  <div class="menu-list" id="modMoreList"></div>
+  <div class="menu-body hide" id="modMoreBody"></div>
 </div>
 
 <div class="toast" id="toast"></div>
@@ -561,19 +637,341 @@ function _navPush(key, title, render, back){
   _navStack.push({key, title, render, back});
   history.pushState({key}, '', '#' + key);
   _updateNavTitle(title);
+  _syncPlatformChrome();
 }
 
-function _isOverlayOpen(){
-  return ['#overlay','#sheet','#toolOverlay','#toolSheet','#menuOverlay','#drawer']
-    .some(function(sel){ var el=$(sel); return el && el.classList.contains('show'); });
+// ---- 弹层栈（OverlayManager）：替代硬编码白名单，统一"退出当前层"路径 ----
+// 设计（方案 A）：每个弹层打开即 history.pushState({ov:id}) 进栈；所有"退出层"入口
+// （关闭钮 / 遮罩点击 / 下滑 / 左缘右滑 / 浏览器返回 / Android 物理返回键）最终都收敛到
+// popstate→_ovPopClose（或手势→_ovRequestClose），不再出现"直接 remove 弹层却不动 history"
+// 导致物理返回跳页的 bug。嵌套弹层由 LIFO 天然逐层关。
+const OverlayStack = [];
+function _ovRegister(id, el, opts){
+  opts = opts || {};
+  OverlayStack.push({ id:id, el:el, onClose:opts.onClose||null, onBeforeClose:opts.onBeforeClose||null, swipeDismiss:opts.swipeDismiss||'none' });
+  if(opts.swipeDismiss === 'down' && el){ el._ovId = id; attachSwipeDismiss(el, 'down'); }
+  history.pushState({ ov:id }, '');   // 进栈：物理返回先关层而非跳页
 }
-function _closeAnyOverlay(){
-  var closed=false;
-  ['#overlay','#sheet','#toolOverlay','#toolSheet','#menuOverlay','#drawer'].forEach(function(sel){
-    var el=$(sel); if(el && el.classList.contains('show')){ el.classList.remove('show'); closed=true; }
+// 就地替换顶层同名弹层：复用当前 history 条目，不 back/push（消除「关后即开」的 history 竞态）。
+// 典型用途：建档完成后把「建档提示」弹层原地换成「复核」弹层，历史条目数不变、返回不跳级。
+function _ovReregister(id, el, opts){
+  opts = opts || {};
+  var t = _ovTop();
+  if(t && t.id === id){
+    _ovUnregister(id); if(t.onClose) t.onClose();          // 拆旧栈 + 拆旧 DOM
+    OverlayStack.push({ id:id, el:el, onClose:opts.onClose||null, onBeforeClose:opts.onBeforeClose||null, swipeDismiss:opts.swipeDismiss||'none' });
+    if(opts.swipeDismiss === 'down' && el){ el._ovId = id; attachSwipeDismiss(el, 'down'); }
+    try{ history.replaceState({ ov:id }, ''); }catch(e){}  // 沿用当前条目，不新增
+    return;
+  }
+  _ovRegister(id, el, opts);                                 // 顶层非同名弹层→退化为普通压栈
+}
+function _ovTop(){ return OverlayStack.length ? OverlayStack[OverlayStack.length-1] : null; }
+function _ovIsOpen(){ return OverlayStack.length > 0; }
+function _ovUnregister(id){
+  for(var i=OverlayStack.length-1;i>=0;i--){ if(OverlayStack[i].id===id){ OverlayStack.splice(i,1); return; } }
+}
+// 同步拆栈+拆 DOM（幂等，供两条关闭路径复用）
+function _ovTearDown(t){ _ovUnregister(t.id); if(t.onClose) t.onClose(); }
+let _ovClosing = false;
+// 用户手势（关闭钮/遮罩/下滑）关闭顶层：同步拆栈+拆 DOM，再 history.back() 弹出 ov 条目；
+// 随后的 popstate 见 _ovClosing 标记，跳过页面同步（页面未变，避免首页/模块被重渲）。
+function _ovDrainSubs(id){
+  // 收起该弹层下的所有子级记录（DOM 随弹层移除，这里只清历史与栈）
+  var n = 0;
+  while(_subStack.length && _subStack[_subStack.length-1].scope === id){ _subStack.pop(); n++; }
+  return n;
+}
+function _ovRequestClose(id){
+  var t = _ovTop(); if(!t || t.id !== id) return;
+  if(t.onBeforeClose){
+    var r = t.onBeforeClose();
+    var proceed = function(v){ if(v===false) return; var n=_ovDrainSubs(id); _ovTearDown(t); _ovClosing = true; if(n>0) history.go(-(n+1)); else history.back(); };
+    if(r && typeof r.then === 'function'){ r.then(proceed); return; }
+    if(r === false) return;
+  }
+  var n = _ovDrainSubs(id);
+  _ovTearDown(t);
+  _ovClosing = true;
+  if(n>0) history.go(-(n+1)); else history.back();
+}
+function _ovCloseTop(){ var t=_ovTop(); if(t) _ovRequestClose(t.id); }
+// 物理返回键路径：浏览器已弹出 ov 条目，popstate 到这里拆栈+拆 DOM（页面未变，不重渲）
+function _ovPopClose(){
+  var t = _ovTop(); if(!t) return false;
+  _ovTearDown(t);
+  _syncPlatformChrome();
+  return true;
+}
+// ---- 子级（drill-down）返回：在某弹层内打开子视图时压一条 sub 历史条目 ----
+// 任何返回（物理/手势/顶部返回钮/自定义返回钮）都优先收起当前子级，而非关闭弹层或跳页。
+const _subStack = [];   // [{ scope, key, collapse }]
+let _subClosing = false;
+function _openSub(scope, key, collapse){
+  if(_subStack.length && _subStack[_subStack.length-1].scope===scope){ _subStack.pop(); } // 同作用域重复打开→替换
+  _subStack.push({ scope:scope, key:key, collapse:collapse });
+  history.pushState({ sub:key, scope:scope }, '');   // 不写 hash，避免干扰页面导航
+}
+function _subPop(){ var s=_subStack.pop(); if(s && s.collapse) s.collapse(); return s; }
+function _subTopScope(){ return _subStack.length ? _subStack[_subStack.length-1].scope : null; }
+function _collapseSub(){ // 主动收起顶层子级（自定义返回钮/手势调用）：拆栈 + 拆 DOM + 退 history 条目
+  if(!_subStack.length) return false;
+  _subPop();
+  _subClosing = true;
+  history.back();
+  return true;
+}
+// 模块级"更多"白名单：仅在此列出的模块在顶栏右上角显示模块级"更多"(按钮坐标同平台"更多")。
+// 后续模块接入只需在此登记 key 即可复用，无需改动平台层逻辑。
+const MODULE_MORE = { unbind:true };
+// 平台/模块层级铬（顶栏"更多"按钮）：模块内隐藏平台级"更多"；opt-in 模块显示模块级"更多"
+function _syncPlatformChrome(){
+  var top = _navStack.length ? _navStack[_navStack.length-1].key : 'home';
+  var inModule = _navStack.length > 1;
+  var bm = $('#btnMore'); if(bm) bm.style.display = inModule ? 'none' : '';
+  var mm = $('#btnMoreModule'); if(mm) mm.style.display = (inModule && MODULE_MORE[top]) ? '' : 'none';
+}
+// 从弹层导航到新页面：关闭弹层 DOM 并"替换"其 history 条目为页面条目，避免 ov 条目残留竞态
+function _navReplace(key, title, render){
+  var top = _ovTop();
+  if(top){ _ovTearDown(top); history.replaceState({ key:key }, '', '#'+key); }
+  else { history.pushState({ key:key }, '', '#'+key); }
+  _navStack.push({ key:key, title:title, render:render, back:null });
+  _updateNavTitle(title);
+  _syncPlatformChrome();
+}
+// 通用确认弹窗（替代原生 confirm，受弹层栈管理，返回 via 回调）
+function _ovConfirm(msg, cb){
+  var ov=document.createElement('div');
+  ov.style.cssText='position:fixed;inset:0;z-index:10002;background:rgba(0,0,0,.6);display:flex;align-items:center;justify-content:center;padding:14px';
+  ov.innerHTML='<div style="max-width:320px;width:100%;background:var(--bg,#fff);border-radius:14px;padding:18px;box-shadow:0 8px 30px rgba(0,0,0,.3)">'+
+     '<div style="font-size:14px;line-height:1.6;margin-bottom:14px;color:var(--txt,#222)">'+esc(msg)+'</div>'+
+     '<div style="display:flex;gap:8px;"><button class="btn ghost" id="cfNo" style="flex:1">保留</button>'+
+     '<button class="btn" id="cfYes" style="flex:1;background:#dc2626;border:none;color:#fff">放弃</button></div></div>';
+  document.body.appendChild(ov);
+  var settled=false;
+  var done=function(v){ if(settled) return; settled=true; ov.remove(); if(cb) cb(v); };
+  ov.querySelector('#cfYes').onclick=function(){ _ovRequestClose('ov-ov-confirm'); done(true); };
+  ov.querySelector('#cfNo').onclick=function(){ _ovRequestClose('ov-ov-confirm'); done(false); };
+  _ovRegister('ov-ov-confirm', ov, { onClose:function(){ ov.remove(); done(false); } });
+}
+// 模块级对话弹层（维修解绑的"解绑账号/使用记录"等）——独立于平台"更多"，满足层级边界
+function openModuleDialog(id, title, renderInto){
+  if(_ovIsOpen() && _ovTop().id===id) return;
+  var ov=document.createElement('div');
+  ov.style.cssText='position:fixed;inset:0;background:rgba(0,0,0,.45);display:flex;align-items:center;justify-content:center;z-index:9999;padding:16px;';
+  ov.innerHTML='<div style="max-width:540px;width:94%;max-height:86vh;overflow:auto;background:var(--bg,#fff);border:1px solid var(--bd,#ddd);border-radius:14px;padding:16px 18px;box-shadow:0 8px 30px rgba(0,0,0,.25);">'+
+    '<div data-ov-grip style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">'+
+    '<h3 style="margin:0;font-size:16px;color:var(--txt,#222)">'+esc(title)+'</h3>'+
+    '<button class="btn sm" id="modDlgClose">✕</button></div>'+
+    '<div id="modDlgBody"></div></div>';
+  document.body.appendChild(ov);
+  _ovRegister(id, ov, { onClose:function(){ ov.remove(); }, swipeDismiss:'down' });
+  ov.querySelector('#modDlgClose').onclick=function(){ _ovRequestClose(id); };
+  ov.addEventListener('click', function(e){ if(e.target===ov) _ovRequestClose(id); });
+  renderInto(ov.querySelector('#modDlgBody'), ov);
+}
+// ---- 模块级"更多"收纳（底部弹层，仅 opt-in 模块显示，按钮坐标同平台"更多"顶栏右上角）----
+// 与平台"更多"(右侧抽屉·平台级)在层级身份上区分：模块"更多"以底部弹层呈现，仅收纳本模块次级入口。
+function openModuleMore(){
+  if(_ovIsOpen() && _ovTop().id==='ov-mod-more') return;
+  var ov = $('#modMoreOverlay'), sheet = $('#modMoreSheet');
+  var list = sheet.querySelector('#modMoreList');
+  list.innerHTML =
+    '<div class="menu-item" data-act="unbindauth"><span class="mi-ic">🔑</span>解绑帐号</div>' +
+    '<div class="menu-item" data-act="usage"><span class="mi-ic">📋</span>使用记录</div>';
+  list.querySelector('[data-act=unbindauth]').onclick = function(){ _modMoreOpenSub('unbindauth'); };
+  list.querySelector('[data-act=usage]').onclick = function(){ _modMoreOpenSub('usage'); };
+  ov.classList.add('show'); sheet.classList.add('show');
+  _ovRegister('ov-mod-more', sheet, { onClose: closeModMoreDom, swipeDismiss:'down' });
+}
+// 模块"更多"内的子级（解绑帐号/使用记录）：以子级返回接入。
+// 修复旧实现「先 _ovRequestClose('ov-mod-more') 再 openModuleDialog」的 history 竞态：
+//   - 偶发：history.back() 与紧随的 pushState() 同 tick 竞争 → 条目失步 → 偶发多退一级跳出平台；
+//   - 常态：父弹层先被关掉 → 从子页面返回时没有「更多」列表可回（子级回不到上一级）。
+// 现在：子弹层压入 sub 条目（不关父级），返回先收起子级回列表，再关「更多」弹层。
+function _modMoreOpenSub(act){
+  var sheet = $('#modMoreSheet');
+  var list = sheet.querySelector('#modMoreList');
+  var body = sheet.querySelector('#modMoreBody');
+  _openSub('ov-mod-more', 'mod-' + act, function(){
+    list.style.display = '';
+    body.classList.add('hide'); body.innerHTML = '';
   });
-  return closed;
+  list.style.display = 'none';
+  body.classList.remove('hide');
+  if(act === 'unbindauth') renderUnbindAuth(body);
+  else if(act === 'usage') renderUsage(body);
 }
+function closeModMoreDom(){
+  $('#modMoreSheet').classList.remove('show');
+  $('#modMoreOverlay').classList.remove('show');
+  var list = $('#modMoreList'), body = $('#modMoreBody');
+  if(list) list.style.display = '';
+  if(body){ body.classList.add('hide'); body.innerHTML = ''; }
+}
+// 跟手下滑关闭（仅在头部/抓手区起手，避免劫持弹层内滚动；含 touchcancel 回弹）
+function attachSwipeDismiss(el, dir){
+  if(!el || dir!=='down') return;
+  var startY=0, startX=0, dy=0, dx=0, tracking=false, dragging=false;
+  el.addEventListener('touchstart', function(e){
+    if(e.touches.length!==1){ tracking=false; return; }
+    if(!e.target.closest || !e.target.closest('.sheet-head,#brHead,#recClose,[data-ov-grip]')){ tracking=false; return; }
+    var t=e.touches[0]; startY=t.clientY; startX=t.clientX; dy=0; dx=0; tracking=true; dragging=false;
+  }, {passive:true});
+  el.addEventListener('touchmove', function(e){
+    if(!tracking) return;
+    var t=e.touches[0]; dy=t.clientY-startY; dx=t.clientX-startX;
+    if(!dragging){
+      if(dy>10 && dy>Math.abs(dx)*1.5){ dragging=true; }
+      else if(Math.abs(dx)>10 || dy<-10){ tracking=false; return; }
+    }
+    if(dragging && e.cancelable){ e.preventDefault(); el.style.transition='none'; el.style.transform='translateY('+Math.max(0,dy)+'px)'; }
+  }, {passive:false});
+  function reset(){ tracking=false; dragging=false; el.style.transition='transform .25s ease'; el.style.transform=''; }
+  el.addEventListener('touchend', function(){
+    if(!tracking) return;
+    if(dragging && dy>120){ el.style.transition='transform .25s ease'; el.style.transform='translateY(100%)'; setTimeout(function(){ reset(); if(el._ovId) _ovRequestClose(el._ovId); }, 220); }
+    else reset();
+  }, {passive:true});
+  el.addEventListener('touchcancel', reset, {passive:true});
+}
+// ---- 移动端软键盘视口适配（2026-10-15）----
+// iOS 键盘弹出时页面会滚动，真实遮挡高度 = innerHeight - (visualViewport.height + offsetTop)；
+// 同时把可视视口高度写入 --vvh，供弹层/列表/下拉/结果区做动态 max-height。
+// 旧版 v1 误用 innerHeight - vv.height（漏 offsetTop），且列表 flex:1 撑开弹层导致输入框上移，均已修。
+// 【2026-10-15 v4】内核差异兜底：innerHeight 在部分内核会随键盘一起收缩 → kb 恒为 0，
+// 弹层 bottom:0 即落在键盘顶/键盘内，输入框被盖。故 v4 不用 innerHeight 做唯一真源：
+//   1) 键盘高度 kb = max(0, innerHeight - (vv.height + vv.offsetTop))，只在 innerHeight 未收缩时有效；
+//   2) 再做一次「几何自校正」——量输入框底边 vs 可见视口底边，不够就追加 lift，强制输入框在键盘上沿之上；
+//   3) 焦点在输入框但读数仍异常（0 高度/无 visualViewport）时，按屏幕高度给一个保守估算 lift。
+// 【2026-10-15 v6】键盘缝隙根治：
+//   缝隙 = ①.sheet 的 padding-bottom(16px + safe-area) + ②.KB_SAFE_GAP 预留间距。
+//   两者都是「人肉留白」，与真实键盘高度无关，故键盘弹起时必然出现 30px 左右的死区。
+//   改法：①键盘可见时 .sheet.kb-open{padding-bottom:0}（键盘已占据底部，safe-area 交由键盘接管）；
+//        ②KB_SAFE_GAP 归零——对齐精度改由「几何自校正」按真实视口差值保证，不写死数值。
+//   关键实测（Edge 内核 + CDP）：键盘为 overlay 模式时 innerHeight 会跟着缩，kbReal=0，
+//   旧公式把 --kb-safe 写成固定 14px，即「无论键盘多高都凭空抬 14px」，这就是缝隙的另一半来源。
+var KB_SAFE_GAP = 0;       // 输入框底边与键盘顶的预留间距＝0（贴合）；仅在边框抗锯齿需要时可设 1
+var KB_MIN_VISIBLE = 80;   // 视口相对「无键盘基线」缩小超过该值才认定键盘可见
+var KB_INFER_GAP = 72;     // 几何推断阈值：输入框底边离窗口底边超过该值即认定下方被键盘占据
+//【v8 关键修正】KB_FALLBACK（screen.height 比例估算）已整段删除，真机上必然造假抬升：
+//   screen.height 是物理屏幕高(844)，键盘弹起时 screenH - vvH 恒为正 → 凭空抬约141px
+//   → 弹层架空 → 弹层底与键盘顶之间露出 .overlay 半透明带（能透出首页 footer 文案）。
+// 判定只认「视口相对基线 _kbBaseVh 的缩小量」这一真实测量。
+var _kbBaseVh = 0;
+var _kbLastVh = '';    // 轮询用的指纹，仅在视口变化时重算
+function _kbReadVh(){
+  const vv = window.visualViewport;
+  return vv ? Math.round(vv.height) : window.innerHeight;
+}
+function _kbSyncBase(){
+  var focused = document.activeElement;
+  var isField = focused && (focused.tagName === 'INPUT' || focused.tagName === 'TEXTAREA');
+  if(!isField) _kbBaseVh = _kbReadVh();   // 无文本焦点时，视为「无键盘」基线
+}
+function _kbVisible(){
+  // 基线缺失时（初始化早于首次测量）以当前视口为基线，绝不用 screen.height 去猜。
+  if(!_kbBaseVh) _kbBaseVh = _kbReadVh();
+  return (_kbBaseVh - _kbReadVh()) > KB_MIN_VISIBLE ? 1 : 0;
+}
+//【兜底】不依赖基线、不依赖 visualViewport：纯几何推断。
+// 若聚焦的输入框底边明显高于窗口底边，说明下方被键盘占据（键盘弹起会把可视区顶上来）。
+// 桌面无键盘时输入框就在弹层底部、紧贴窗口底，差值≈padding，故用较大阈值区分。
+function _kbInferFromFocus(focused){
+  if(!focused || !focused.getBoundingClientRect) return 0;
+  var r = focused.getBoundingClientRect();
+  if(!r.height) return 0;
+  return (window.innerHeight - Math.round(r.bottom)) > KB_INFER_GAP ? 1 : 0;
+}
+function _kbBaseOffset(){
+  const vv = window.visualViewport;
+  if(!vv) return 0;
+  return Math.max(0, window.innerHeight - (Math.round(vv.height) + Math.round(vv.offsetTop)));
+}
+function _kbVisibleBottom(){
+  const vv = window.visualViewport;
+  if(!vv) return window.innerHeight;
+  return Math.round(vv.height) + Math.round(vv.offsetTop);
+}
+function updateKeyboardMetrics(){
+  const root = document.documentElement;
+  const vv = window.visualViewport;
+  root.style.setProperty('--kb-offset', _kbBaseOffset() + 'px');
+  root.style.setProperty('--vvh', (vv ? Math.round(vv.height) : window.innerHeight) + 'px');
+
+  var focused = document.activeElement;
+  var isTextField = !!(focused && (focused.tagName === 'INPUT' || focused.tagName === 'TEXTAREA'
+                 || focused.isContentEditable));
+  // 键盘可见判定（跨浏览器）：
+  //   判据 = 「有文本焦点」AND「视口相对基线/屏幕明显缩小」。
+  //   必须带焦点条件 —— 否则桌面浏览器因工具栏/书签栏本身就存在上百 px 视口差值，
+  //   在「点击输入框但无软键盘」时会误判，使整页 padding 被清零、弹层错位。
+  var kbOn = (_kbVisible() || _kbInferFromFocus(focused)) && isTextField;
+  // 挂到 <html>：所有弹层（#sheet 选图纸 / #toolSheet 管理）统一生效，
+  // 避免只给 #sheet 加类导致其它弹层 padding 残留。
+  root.classList.toggle('kb-open', !!kbOn);
+
+  // lift = 让弹层底边恰好贴住「可见视口底边」（= 键盘上沿）所需的抬升量。
+  // 【2026-10-15 修正·删掉屏幕高兜底】此前有一条「screen.height - vv.height」按 0.42 比例估算的兜底，
+  // 在真机上必然造假抬升：screen.height 是「物理屏幕高」(844)，不等于可视视口高，
+  // 键盘弹起时 screenH - vvH 恒为正 → 凭空算出约 141px → 弹层被架在半空，
+  // 弹层底与键盘顶之间露出 141px 的 .overlay 半透明带（能透出首页 footer 文案）。
+  // 这就是「输入框下方出现半透明空白带」的根因，该分支已整段删除，不再复活。
+  //
+  // 现在只保留两条真实测量，二者都取「输入框底边低于键盘顶多少」这一几何差：
+  //   ① _kbBaseOffset()：innerHeight 与 vv 同时收缩时为 0，overlay 模式为真实键盘高；
+  //   ② 几何自校正：直接量 focused.getBoundingClientRect().bottom 与可见视口底边的差。
+  // 输入框已高于可见视口底边时（弹层已就位）over 为负，lift 归零 → 绝不抬起。
+  var lift = 0;
+  if(kbOn && vv){
+    lift = _kbBaseOffset();
+    var over = Math.round(focused.getBoundingClientRect().bottom) - _kbVisibleBottom();
+    if(over > lift) lift = over;
+    if(lift < 0) lift = 0;
+  }
+  root.style.setProperty('--kb-safe', (lift + KB_SAFE_GAP) + 'px');
+  _kbSyncBase();
+}
+function initKeyboardMetrics(){
+  _kbLastVh = _kbReadVh() + '|' + (window.visualViewport ? Math.round(window.visualViewport.offsetTop) : 0);
+  updateKeyboardMetrics();
+  if(window.visualViewport){
+    window.visualViewport.addEventListener('resize', updateKeyboardMetrics);
+    window.visualViewport.addEventListener('scroll', updateKeyboardMetrics);
+  }
+  window.addEventListener('resize', updateKeyboardMetrics);
+  window.addEventListener('orientationchange', function(){ setTimeout(updateKeyboardMetrics, 300); });
+  // 聚焦/失焦时多次重算，覆盖键盘弹出动画与 iOS 页面滚动；
+  // 再补两段 rAF 连帧校正（键盘动画期间 visualViewport 连续变化，事件可能合并或丢失）。
+  ['focusin','focusout'].forEach(function(ev){
+    document.addEventListener(ev, function(){
+      [0, 80, 300, 600, 1000].forEach(function(t){ setTimeout(updateKeyboardMetrics, t); });
+      var frames = 0;
+      (function tick(){
+        updateKeyboardMetrics();
+        if(frames++ < 90) requestAnimationFrame(tick);   // 90 帧≈1.5s，覆盖各 ROM 键盘动画
+      })();
+    });
+  });
+  // 键盘候选条（中文 IME）会再次改变视口高度，输入时也重算
+  document.addEventListener('input', function(e){
+    if(e.target && (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA')){
+      setTimeout(updateKeyboardMetrics, 0);
+      setTimeout(updateKeyboardMetrics, 250);
+    }
+  }, true);
+  // 兜底轮询：少数内核（部分国产 ROM / 定制 WebView）在键盘弹起时不派发 visualViewport.resize，
+  // 仅有事件驱动的实现会让弹层停在旧位置。此处 250ms 低频重算，值未变即跳过写 DOM，开销可忽略。
+  setInterval(function(){
+    var cur = _kbReadVh() + '|' + (window.visualViewport ? Math.round(window.visualViewport.offsetTop) : 0);
+    if(cur !== _kbLastVh){
+      _kbLastVh = cur;
+      updateKeyboardMetrics();
+    }
+  }, 250);
+}
+initKeyboardMetrics();
 // 左缘右滑返回手势（与顶部 #pageBack 走同一条 _navBack 路径，逐级返回）
 function initSwipeBack(){
   var sx=0, sy=0, tracking=false, startEl=null, W=window.innerWidth, back=false;
@@ -582,6 +980,8 @@ function initSwipeBack(){
     if(e.touches.length!==1){ tracking=false; return; }
     var t=e.touches[0]; sx=t.clientX; sy=t.clientY; tracking=true; back=false;
     startEl = document.elementFromPoint(sx, sy);
+    // 横向滚动/轮播/自定义手势宿主/显式关闭：不接管左缘返回，避免误抢手势
+    if(startEl && startEl.closest && startEl.closest('[data-swipeback="off"],[data-scroll-x],[data-gesture-owner],.carousel,.hscroll')){ tracking=false; return; }
   }, {passive:true});
   app.addEventListener('touchmove', function(e){
     if(!tracking) return;
@@ -604,10 +1004,15 @@ function initSwipeBack(){
     if(el && el.closest && (el.closest('canvas') || el.closest('input') || el.closest('textarea') || el.closest('select'))) return;
     _navBack();
   }, {passive:true});
+  app.addEventListener('touchcancel', function(){ tracking=false; back=false; }, {passive:true});
 }
 function _navBack(){
-  // 优先关闭当前打开的弹层/抽屉（选择图纸、管理、更多等），再走历史回退
-  if (_closeAnyOverlay()) return;
+  // 优先收起顶层弹层内的子级：在弹窗内打开子菜单时，返回先收起子级而非关弹层
+  if (_ovIsOpen()){
+    var top = _ovTop();
+    if (_subStack.length && _subTopScope() === top.id){ _collapseSub(); return; }
+    _ovCloseTop(); return;
+  }
   if (_navStack.length <= 1) return;  // 已在首页，不再回退
   // 只触发浏览器历史回退，栈同步与渲染由 popstate 统一处理
   history.back();
@@ -637,6 +1042,7 @@ function _navSyncFromHash(){
     renderPlatformHome();
     _updateNavTitle('生产管理');
   }
+  _syncPlatformChrome();
 }
 
 function _updateNavTitle(title){
@@ -654,9 +1060,15 @@ async function loadModules(){
     const mods = await (await fetch('api/modules')).json();
     modulesCache = mods || [];
   }catch(e){ modulesCache = []; }
-  // 监听系统返回手势/浏览器返回：统一由 _navSyncFromHash 处理
+  // 监听系统返回手势/浏览器返回：先拆弹层（方案 A），否则按 hash 同步页面
   window.addEventListener('popstate', function(e){
-    _navSyncFromHash();
+    if(_ovClosing){ _ovClosing=false; _syncPlatformChrome(); return; }  // 本次返回仅用于关弹层，页面未变
+    if(_subClosing){ _subClosing=false; _syncPlatformChrome(); return; } // 本次返回仅用于收起子级，弹层/页面未变
+    var top = _ovTop();
+    // 优先收起弹层内的子级：在弹窗内打开子菜单时，返回先收起子级而非关弹层
+    if(top && _subStack.length && _subTopScope() === top.id){ _subPop(); _syncPlatformChrome(); return; }
+    if(_ovPopClose()) return;        // 物理返回键关弹层（逐层）
+    _navSyncFromHash();              // 否则按 hash 同步页面
   });
   // 左缘右滑返回手势
   initSwipeBack();
@@ -805,14 +1217,12 @@ function renderUnbindModule(){
       <button class="btn-search" id="ubBtnSearch">🔍 搜索</button>
       <button class="btn-outer" id="ubBtnOuter">📦 外箱解绑</button>
       <button class="btn-repair" id="ubBtnRepair">🔧 维修解绑</button>
-      <button class="btn-usage" id="ubBtnUsage">📋 记录</button>
     </div>`;
   $('#ubBtnSearch').onclick = unbindSearch;
   $('#ubBtnOuter').onclick = unbindOuter;
   $('#ubBtnRepair').onclick = unbindRepair;
-  $('#ubBtnUsage').onclick = ()=>{ openDrawer(); showMenuContent('usage'); };
   document.querySelectorAll('.ub-scan').forEach(b => { b.onclick = () => openScan(b.dataset.target); });
-  const sc = document.getElementById('scanClose'); if (sc) sc.onclick = closeScan;
+  const sc = document.getElementById('scanClose'); if (sc) sc.onclick = ()=> _ovRequestClose('ov-scan');
 }
 
 function unbindGetValues(){
@@ -1140,12 +1550,36 @@ function renderList(box, list, onSelect){
       </div>
       <span style="color:var(--sub)">选择 ›</span>
     </div>`).join('');
-  box.querySelectorAll('.item[data-id]').forEach(el=>{
-    el.onclick=()=> onSelect(parseInt(el.dataset.id,10));
-  });
+  // 【2026-10-15 修复·首击无效】不再逐项 el.onclick。
+  // 实测（Edge 内核 + CDP 真实 touch，位移 232px）：键盘弹出时点列表项 → 键盘收起 →
+  // 弹层随 --kb-safe 回缩 232px → 浏览器把 click 派发到 touchstart 位置的**当前**元素，
+  // 此时那里已是 #overlay，于是 onSelect 从未执行，且 overlay 的 closeSheet 顺手把弹层关掉，
+  // 表现为「要点两次才选中，且第一次弹层还消失」。
+  // 改为 pointerdown 锁定目标 + window pointerup 兑现，全程不依赖 e.target：
+  //   - 目标在按下瞬间就已确定，后续任何布局位移/元素重建都不影响；
+  //   - pointercancel（列表滚动中断手势）时释放，不会误选。
+  _bindListTap(box, onSelect);
+}
+// 列表项点选（对 box 幂等，重复调用只绑一次）
+function _bindListTap(box, onSelect){
+  if(box.__tapBound){ box.__tapSel = onSelect; return; }
+  box.__tapBound = true; box.__tapSel = onSelect;
+  let pressed = null;
+  box.addEventListener('pointerdown', function(e){
+    const it = e.target.closest ? e.target.closest('.item[data-id]') : null;
+    pressed = it ? {id: parseInt(it.dataset.id, 10), t: Date.now()} : null;
+  }, true);
+  box.addEventListener('pointercancel', function(){ pressed = null; }, true);
+  window.addEventListener('pointerup', function(){
+    const p = pressed; pressed = null;
+    if(!p) return;
+    const fn = box.__tapSel;
+    if(typeof fn === 'function') fn(p.id);
+  }, true);
 }
 function bindSearch(inputEl, box, onSelect){
   let _t;
+  _bindListTap(box, onSelect);
   inputEl.oninput = (e)=>{
     const q = e.target.value.trim().toLowerCase();
     clearTimeout(_t);
@@ -1159,24 +1593,41 @@ function bindSearch(inputEl, box, onSelect){
 }
 
 // ---- 选图纸 弹层 ----
+// 【2026-10-15】手势起点守卫：若本次 touch/pointer 的起点在 #sheet 内，则后续派发到 #overlay 的 click
+// 是布局位移造成的「错位 click」，不能再当作「点遮罩关闭」。否则选中图纸时弹层会被顺手关掉。
+let _sheetPressIn = false;
+(function(){
+  const sh = $('#sheet');
+  if(!sh) return;
+  sh.addEventListener('pointerdown', function(){ _sheetPressIn = true; }, true);
+  window.addEventListener('pointerup', function(){
+    setTimeout(function(){ _sheetPressIn = false; }, 0);   // 让本次手势后续派发的 click 先跑完
+  }, true);
+})();
+function closeSheet(){
+  $('#sheet').classList.remove('show');
+  $('#overlay').classList.remove('show');
+}
+function overlayTapClose(){
+  if(_sheetPressIn) return;    // 手势起于弹层内部 → 不关
+  _ovRequestClose('ov-sheet');
+}
 function openSheet(action){
   pendingAction = action;
   $('#pickerSearch').value='';
   $('#overlay').classList.add('show');
   $('#sheet').classList.add('show');
   loadDrawings($('#pickerList'), onPick);
-}
-function closeSheet(){
-  $('#sheet').classList.remove('show');
-  $('#overlay').classList.remove('show');
+  updateKeyboardMetrics();
+  _ovRegister('ov-sheet', $('#sheet'), { onClose: closeSheet, swipeDismiss:'down' });
 }
 function onPick(id){
-  closeSheet();
   var isCmp = (pendingAction==='compare');
-  // 接入导航栈：使「返回」可逐级回到模块首页，而非直接跳回平台首页
-  _navPush(isCmp?('cmp'+id):('det'+id), isCmp?'拍照比对':'图纸详情', function(){
+  var key = isCmp?('cmp'+id):('det'+id);
+  // 从弹层导航到新页面：_navReplace 拆弹层栈并 replaceState 其 history 条目，避免 ov 条目残留竞态
+  _navReplace(key, isCmp?'拍照比对':'图纸详情', function(){
     if(isCmp) openCompare(id); else openDetail(id);
-  }, null);
+  });
   if(isCmp) openCompare(id); else openDetail(id);
 }
 
@@ -1565,7 +2016,9 @@ async function openV2Session(sessionId){
     <div class="meta-line" style="font-size:11px;opacity:.7;">共 ${esc(String(d.recordCount||0))} 张照片 · 跨部位合并结论（任一部位缺标→缺标；全一致→一致；含存疑/混合→需复核）</div>
     <div style="max-height:52vh;overflow:auto;margin-top:8px;border:1px solid var(--bd);border-radius:8px;padding:4px 8px;">${agg||'<div class="empty">无数据</div>'}</div>
     <div style="margin-top:10px;text-align:right;"><button class="btn sm" id="ovClose">关闭</button></div></div>`);
-  overlay.querySelector('#ovClose').onclick = ()=> overlay.remove();
+  _ovRegister('ov-v2-session', overlay, { onClose: function(){ overlay.remove(); } });
+  overlay.querySelector('#ovClose').onclick = ()=> _ovRequestClose('ov-v2-session');
+  overlay.onclick = (e)=>{ if(e.target===overlay) _ovRequestClose('ov-v2-session'); };
 }
 
 // 简易全屏弹层（浅色商务风，跟随主题变量）
@@ -1617,6 +2070,15 @@ function drawPhotoAnnotations(r, vs, colorOf, qrSeq){
       const items = [];
       (bm.top.elements || []).forEach(e => items.push(e));
       (bm.extra||[]).forEach(e => items.push(e));
+      // 【2026-10-09 嵌套框绘制顺序】按框面积降序：大框先画、小框后画。
+      // 根因（记录 1516 实证）：字符级收窄后的红框是「整行绿框」的子框——两者 photoNorm
+      // 同 y、同 h、左边界 x 相同，仅宽度不同（红 0.1872 vs 绿 0.7019）。按元素数组原序绘制时
+      // 红元素在先、绿元素在后，绿框后画把红框的上/下/左三条边整条覆盖 → 视觉上红框只剩一条线。
+      // Array.sort 稳定，同面积元素仍保持原序。
+      items.sort((a,b) => {
+        const area = e => { const p = e && e.photoNorm; return (p && p.length >= 4) ? p[2]*p[3] : -1; };
+        return area(b) - area(a);
+      });
       items.forEach(e => {
         const pn = e.photoNorm;
         if(!pn || pn.length < 4) return;                 // L3：照片侧无坐标 → 不画框（仅列表标注）
@@ -1821,6 +2283,8 @@ async function renderHistory(box){
 }
 
 // 匹配记录查看器：点击缩略图放大查看「已标示原图」+ 结论摘要
+// 【2026-10-09】历史记录也能画四色框：拉 /records/{id} 详情（后端回吐 blockMatch + photoUrl），
+//   用 canvas 复用 drawPhotoAnnotations 的画框逻辑；旧记录无 blockMatch 时退回静态原图。
 function openRecordViewer(id, list){
   const r = (list||[]).find(x=>+x.id===+id) || {};
   const c = r.counts || {};
@@ -1829,15 +2293,101 @@ function openRecordViewer(id, list){
   const ov = document.createElement('div');
   ov.style.cssText='position:fixed;inset:0;z-index:9999;background:rgba(0,0,0,.8);display:flex;flex-direction:column;align-items:center;padding:14px;overflow:auto';
   ov.innerHTML = `
-    <div style="width:100%;max-width:900px;display:flex;justify-content:space-between;align-items:center;gap:10px;color:#fff;margin-bottom:6px;font-size:13px">
+    <div data-ov-grip style="width:100%;max-width:900px;display:flex;justify-content:space-between;align-items:center;gap:10px;color:#fff;margin-bottom:6px;font-size:13px">
       <div style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">记录 #${r.id} · ${esc(r.drawingKey||'')} · ${esc((r.createdAt||'').replace('T',' ').slice(0,19))}</div>
-      <button class="btn ghost sm" style="color:#fff;flex:none" id="recClose">关闭 ✕</button>
+      <button class="btn ghost sm" style="color:#fff;background:rgba(255,255,255,.10);border-color:rgba(255,255,255,.35);flex:none" id="recClose">关闭 ✕</button>
     </div>
     <div style="color:#ddd;font-size:12px;margin-bottom:8px">${chips||''}</div>
-    <img src="api/drawingsv2/records/${r.id}/photo?mode=full" alt="" style="max-width:min(96vw,900px);max-height:74vh;border-radius:10px;background:#fff">`;
-  ov.querySelector('#recClose').onclick=()=> ov.remove();
-  ov.addEventListener('click', e=>{ if(e.target===ov) ov.remove(); });
+    <div id="recMarkWrap" style="max-width:min(96vw,900px);max-height:74vh;overflow:auto;border-radius:10px;background:#fff">
+      <img id="recMarkImg" src="api/drawingsv2/records/${r.id}/photo?mode=full" alt="" style="display:block;max-width:100%;height:auto;border-radius:10px">
+      <canvas id="recMarkCanvas" style="display:block;max-width:100%;height:auto"></canvas>
+    </div>
+    <div id="recMarkTip" style="color:#9ca3af;font-size:11px;margin-top:6px"></div>`;
   document.body.appendChild(ov);
+  _ovRegister('ov-rec-viewer', ov, { onClose: function(){ ov.remove(); }, swipeDismiss:'down' });
+  ov.querySelector('#recClose').onclick=()=> _ovRequestClose('ov-rec-viewer');
+  ov.addEventListener('click', e=>{ if(e.target===ov) _ovRequestClose('ov-rec-viewer'); });
+
+  // 拉详情拿 blockMatch，再叠加画框（失败/旧记录无数据则保持静态原图）
+  fetch(`api/drawingsv2/records/${r.id}`)
+    .then(res => { if(!res.ok) throw new Error('HTTP '+res.status); return res.json(); })
+    .then(d => {
+      const bm = d && d.blockMatch;
+      if(!bm || bm.enabled !== true || !bm.top){
+        const tip = ov.querySelector('#recMarkTip');
+        if(tip) tip.textContent = '该记录无四色标示数据（拍摄于四色引擎上线前）';
+        return;
+      }
+      // 用历史快照的 payload 组装绘制输入；照片走同源 URL，故photoUrl 直接指向记录端点
+      const payload = {
+        blockMatch: bm,
+        photoUrl: `api/drawingsv2/records/${r.id}/photo?mode=full`,
+        verdicts: d.verdicts || []
+      };
+      const img = ov.querySelector('#recMarkImg');
+      const cv  = ov.querySelector('#recMarkCanvas');
+      if(!img || !cv) return;
+      const draw = () => drawRecordAnnotations(cv, payload);
+      if(img.complete && img.naturalWidth) draw();
+      else img.onload = draw;
+      // 原图在下、canvas 叠在上层同一坐标系（绝对定位贴合）
+      cv.style.position = 'absolute';
+      cv.style.left = '0'; cv.style.top = '0';
+      const wrap = ov.querySelector('#recMarkWrap');
+      if(wrap) wrap.style.position = 'relative';
+      // 等布局稳定后再按显示宽度对齐 canvas
+      requestAnimationFrame(()=>{
+        const dw = img.clientWidth;
+        if(dw > 0){ cv.style.width = dw + 'px'; }
+        draw();
+      });
+      const tip = ov.querySelector('#recMarkTip');
+      const nRed = (bm.top.elements||[]).filter(e=>e.color==='red').length;
+      if(tip) tip.textContent = `四色标示：绿 ${bm.top.nGreen||0} · 红 ${bm.top.nRed||0} · 黄 ${bm.top.nYellow||0}`
+        + (nRed ? `（红框已定位到差异字符）` : '');
+    })
+    .catch(err=>{
+      const tip = ov.querySelector('#recMarkTip');
+      if(tip) tip.textContent = '标示数据加载失败：' + (err.message||err);
+    });
+}
+
+// 历史记录的四色框绘制（与实时结果页 drawPhotoAnnotations 同规则，独立函数避免耦合 DOM id）
+function drawRecordAnnotations(canvas, r){
+  if(!canvas || !r || !r.blockMatch) return;
+  const bm = r.blockMatch;
+  if(!(bm.enabled === true && bm.top)) return;
+  const ctx = canvas.getContext('2d');
+  if(!ctx) return;
+  const img = new Image();
+  img.onload = () => {
+    canvas.width = img.naturalWidth;
+    canvas.height = img.naturalHeight;
+    ctx.clearRect(0,0,canvas.width,canvas.height);
+    ctx.drawImage(img, 0, 0);
+    const lw = Math.max(2, canvas.width / 400);
+    const items = [];
+    (bm.top.elements || []).forEach(e => items.push(e));
+    (bm.extra || []).forEach(e => items.push(e));
+    // 【2026-10-09 嵌套框绘制顺序】与实时页 drawPhotoAnnotations 同规则：面积降序，
+    // 小框（字符级收窄后的红框）后画 → 完整可见，不被整行绿框覆盖。详见该函数注释。
+    items.sort((a,b) => {
+      const area = e => { const p = e && e.photoNorm; return (p && p.length >= 4) ? p[2]*p[3] : -1; };
+      return area(b) - area(a);
+    });
+    items.forEach(e => {
+      const pn = e.photoNorm;
+      if(!pn || pn.length < 4) return;              // L3：无照片坐标 → 不画框
+      // 与实时页一致：码/图标在照片上一律不画框（仅结论卡片说明）
+      if(e.kind === 'qr' || e.kind === 'icon' || e.kind === 'photo_extra_code') return;
+      const [x, y, w, h] = pn;
+      ctx.strokeStyle = bmColorOf(e.color);
+      ctx.lineWidth = lw;
+      ctx.strokeRect(x*canvas.width, y*canvas.height, w*canvas.width, h*canvas.height);
+    });
+  };
+  img.onerror = ()=>{};
+  img.src = r.photoUrl || r.photo;
 }
 
 // ---- 逻辑图块复核弹窗（2026-09-30）----
@@ -1877,38 +2427,49 @@ async function openBlockReview(id){
         const resp = await fetch(`api/drawingsv2/profiles/${id}/blocks`, {method:'POST', headers:{'Content-Type':'application/json'}, body:'{}'});
         if(!resp.ok) throw new Error('HTTP '+resp.status);
       }catch(e){ ov.innerHTML = '<div class="empty">建档失败：'+esc(String((e&&e.message)||e))+'</div>'; return; }
-      ov.remove();
-      openBlockReview(id); // 建档完成，重新进入复核弹窗
+      // 建档完成：openBlockReview 会检测到栈顶仍是 ov-block-review，走 _ovReregister 就地替换为复核弹层
+      // （复用 history 条目，不再 _ovRequestClose+重开，消除 back()/pushState() 竞态导致的偶发跳出平台）
+      openBlockReview(id);
     };
     document.body.appendChild(ov);
+    _ovReregister('ov-block-review', ov, { onClose: function(){ ov.remove(); } });
     return;
   }
-  const pages = [...new Set(src.map(b=>b.pageIndex))].sort((a,b)=>a-b);
+const pages = [...new Set(src.map(b=>b.pageIndex))].sort((a,b)=>a-b);
   const ov = document.createElement('div');
-  ov.style.cssText='position:fixed;inset:0;z-index:10000;background:rgba(0,0,0,.88);display:flex;flex-direction:column;padding:10px;overflow:hidden;color:#eee';
+  ov.id = 'brOv';
   ov.innerHTML = `
-    <div style="display:flex;align-items:center;gap:10px;color:#fff;margin-bottom:8px;font-size:14px;flex:none">
-      <div style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">🧩 逻辑图块复核 · 档案 #${id} · 共 ${src.length} 块</div>
-      <button class="btn ghost sm" id="brSave" style="color:#fff">💾 保存图块</button>
-      <button class="btn sm" id="brConfirm" style="background:#16a34a;color:#fff;border:none;">✓ 复核通过</button>
-      <button class="btn ghost sm" id="brClose" style="color:#fff">关闭 ✕</button>
-    </div>
-    <div style="flex:1;display:flex;gap:10px;min-height:0;">
-      <div id="brWrap" style="flex:1;overflow:auto;display:flex;justify-content:center;align-items:flex-start;background:#15161a;border-radius:10px;padding:8px;">
-        <div id="brStage" style="position:relative;display:inline-block;line-height:0;user-select:none;touch-action:none;">
-          <img id="brImg" alt="" style="max-height:80vh;max-width:100%;display:block;background:#fff">
-        </div>
+    <div id="brHead">
+      <div id="brTitle">🧩 逻辑图块复核 · 档案 #${id} · 共 ${src.length} 块</div>
+      <div id="brBtns">
+        <button class="btn ghost sm" id="brSave">💾 保存图块</button>
+        <button class="btn sm" id="brConfirm" style="background:#16a34a;color:#fff;border:none;">✓ 复核通过</button>
+        <button class="btn ghost sm" id="brClose">关闭 ✕</button>
       </div>
-      <div id="brSide" style="width:286px;flex:none;overflow:auto;background:rgba(255,255,255,.04);border-radius:10px;padding:8px;font-size:12px;"></div>
     </div>
-    <div style="flex:none;color:#bbb;font-size:11px;margin-top:6px;opacity:.8">提示：拖动块框移动位置，拖右下角缩放；右侧可标记空块 / 删除 / 改名。保存即重抽取，复核通过即完成复核。</div>`;
+    <div id="brBody">
+      <div id="brWrap"><div id="brStage"><img id="brImg" alt=""></div></div>
+      <div id="brSideWrap">
+        <div id="brSideHead">
+          <b id="brSideTitle" style="color:#fff;white-space:nowrap">图块列表</b>
+          <span style="flex:1"></span>
+          <button class="btn ghost sm" id="brAdd" style="color:#fff;background:rgba(34,197,94,.28);border-color:#22c55e;">＋ 新增图块</button>
+          <button class="btn ghost sm" id="brFold" style="color:#fff;background:rgba(255,255,255,.10);border-color:rgba(255,255,255,.35);">▾</button>
+        </div>
+        <div id="brSide"></div>
+      </div>
+    </div>
+    <div id="brHint" style="flex:none;color:#bbb;font-size:11px;margin-top:6px;opacity:.8">提示：拖动块框移动位置，拖右下角缩放；可标记空块 / 删除 / 改名 / 新增图块。保存即重抽取（新增或改动的图块会自动重新提取内容），复核通过即完成复核。</div>`;
   document.body.appendChild(ov);
+  _ovReregister('ov-block-review', ov, { onClose: function(){ (st._cleanup||[]).forEach(function(f){try{f();}catch(_){}}); ov.remove(); _brState=null; }, onBeforeClose: function(){ return brDirtyGuard(); }, swipeDismiss:'down' });
 
-  const stage = ov.querySelector('#brStage');
-  const img = ov.querySelector('#brImg');
-  const side = ov.querySelector('#brSide');
-  const cur = { page: pages[0], sel: -1 };
-  const st = { blocks: src };
+  const head=ov.querySelector('#brHead'), btns=ov.querySelector('#brBtns'), title=ov.querySelector('#brTitle');
+  const body=ov.querySelector('#brBody'), wrap=ov.querySelector('#brWrap'), stage=ov.querySelector('#brStage'), img=ov.querySelector('#brImg');
+  const sw=ov.querySelector('#brSideWrap'), sideHead=ov.querySelector('#brSideHead'), sideTitle=ov.querySelector('#brSideTitle'),
+        side=ov.querySelector('#brSide'), foldBtn=ov.querySelector('#brFold'), hint=ov.querySelector('#brHint');
+  const cur = { page: pages[0], sel: -1, mobile:false, folded:false, drawing:false };
+  const st = { blocks: src, _cleanup:[] };
+  st._snapshot = JSON.stringify(src.map(function(b){ return {blockIndex:b.blockIndex, hasMarking:b.hasMarking, name:b.name, norm:b.norm, _deleted:b._deleted}; }));
   _brState = st;
 
   async function loadPreview(){
@@ -1918,30 +2479,73 @@ async function openBlockReview(id){
 
   function activeBlocks(){ return st.blocks.filter(b=>!b._deleted); }
 
+  // ---- 响应式布局：桌面「左图右列」；移动端「上图下可折叠列表」，保证图纸够大可编辑 ----
+  function isMobile(){ return window.matchMedia('(max-width: 860px)').matches; }
+  function applyLayout(){
+    const mob = isMobile(); cur.mobile = mob;
+    ov.style.cssText='position:fixed;inset:0;z-index:10000;background:rgba(0,0,0,.9);display:flex;flex-direction:column;overflow:hidden;color:#eee;';
+    if(mob){
+      ov.style.padding='6px';
+      head.style.cssText='flex:none;display:flex;flex-direction:column;gap:6px;margin-bottom:6px;';
+      title.style.cssText='font-size:13px;font-weight:700;color:#fff;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;';
+      btns.style.cssText='display:flex;gap:8px;';
+      btns.querySelectorAll('button').forEach(b=>{ b.style.flex='1'; b.style.minHeight='40px'; b.style.fontSize='13px'; b.style.padding='8px 4px'; });
+      body.style.cssText='flex:1;display:flex;flex-direction:column;gap:8px;min-height:0;';
+      wrap.style.cssText='flex:1 1 auto;min-height:0;overflow:auto;display:flex;align-items:center;justify-content:center;background:#15161a;border-radius:10px;padding:4px;';
+      img.style.cssText='max-height:100%;max-width:100%;display:block;background:#fff;';
+      sw.style.cssText='flex:none;display:flex;flex-direction:column;min-height:0;background:rgba(255,255,255,.04);border-radius:10px;overflow:hidden;'+(cur.folded?'height:46px;':'max-height:42vh;');
+      foldBtn.style.display='inline-block'; foldBtn.textContent = cur.folded?'▴':'▾';
+      hint.style.display='none';
+    }else{
+      ov.style.padding='10px';
+      head.style.cssText='flex:none;display:flex;align-items:center;gap:10px;margin-bottom:8px;font-size:14px;';
+      title.style.cssText='flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;';
+      btns.style.cssText='display:flex;gap:10px;';
+      btns.querySelectorAll('button').forEach(b=>{ b.style.flex=''; b.style.minHeight=''; b.style.fontSize=''; b.style.padding=''; });
+      body.style.cssText='flex:1;display:flex;gap:10px;min-height:0;';
+      wrap.style.cssText='flex:1;overflow:auto;display:flex;justify-content:center;align-items:flex-start;background:#15161a;border-radius:10px;padding:8px;';
+      img.style.cssText='max-height:80vh;max-width:100%;display:block;background:#fff;';
+      sw.style.cssText='width:286px;flex:none;display:flex;flex-direction:column;background:rgba(255,255,255,.04);border-radius:10px;overflow:hidden;';
+      foldBtn.style.display='none';
+      hint.style.display='block';
+    }
+    stage.style.cssText='position:relative;display:inline-block;line-height:0;user-select:none;touch-action:none;';
+    sideHead.style.cssText='flex:none;display:flex;align-items:center;gap:6px;padding:'+(mob?'8px':'6px')+' 8px;border-bottom:1px solid rgba(255,255,255,.12);font-size:12px;';
+    side.style.cssText='flex:1;min-height:0;overflow:auto;padding:8px;font-size:12px;';
+  }
+  const onResize = ()=>{ applyLayout(); };
+  window.addEventListener('resize', onResize);
+  st._cleanup.push(()=>window.removeEventListener('resize', onResize));
+
+  function paintSel(){
+    stage.querySelectorAll('.blk').forEach(d=>{
+      const seld = (d._idx===cur.sel);
+      d.style.borderColor = seld?'#ffd54f':'#4fc3f7';
+      d.style.background = seld?'rgba(255,213,79,.12)':'rgba(79,195,247,.08)';
+    });
+  }
+
   function render(){
-    // 清除旧 overlay
     stage.querySelectorAll('.blk').forEach(e=>e.remove());
     activeBlocks().forEach((b, idx)=>{
+      if(b.pageIndex!==cur.page) return;   // 只画当前页
       const [x,y,w,h] = b.norm;
       const d = document.createElement('div');
-      d.className = 'blk';
-      d.dataset.idx = idx;
+      d.className = 'blk'; d._idx = idx; d._b = b;
       const seld = (cur.sel===idx);
       d.style.cssText = `position:absolute;left:${x*100}%;top:${y*100}%;width:${w*100}%;height:${h*100}%;box-sizing:border-box;`
         + `border:2px solid ${seld?'#ffd54f':'#4fc3f7'};background:${seld?'rgba(255,213,79,.12)':'rgba(79,195,247,.08)'};`
         + `cursor:move;border-radius:3px;`;
-      // 标签
       const lab = document.createElement('div');
       lab.style.cssText='position:absolute;left:0;top:-16px;font-size:10px;line-height:14px;white-space:nowrap;color:#fff;background:rgba(0,0,0,.55);padding:0 4px;border-radius:3px;';
-      lab.textContent = (b.name||('#'+b.blockIndex)) + (b.hasMarking?'':' · 空块');
+      lab.textContent = (b.name||('#'+b.blockIndex)) + (b.hasMarking?'':' · 空块') + (b._isNew?' · 新':'');
       d.appendChild(lab);
-      // 缩放手柄
       const hz = document.createElement('div');
-      hz.style.cssText='position:absolute;right:-7px;bottom:-7px;width:14px;height:14px;background:#ffd54f;border:1px solid #333;border-radius:3px;cursor:nwse-resize;';
+      hz.style.cssText='position:absolute;right:-7px;bottom:-7px;width:22px;height:22px;background:#ffd54f;border:1px solid #333;border-radius:4px;cursor:nwse-resize;';
       hz.dataset.handle='1';
       d.appendChild(hz);
       bindDrag(d, hz, b);
-      d.addEventListener('pointerdown', ()=>{ cur.sel = idx; render(); });
+      d.addEventListener('pointerdown', ()=>{ cur.sel = idx; paintSel(); renderSide(); });  // 仅高亮，不重建（否则拖拽中断）
       stage.appendChild(d);
     });
     renderSide();
@@ -1976,22 +2580,75 @@ async function openBlockReview(id){
     d.addEventListener('pointercancel', up);
   }
 
+  // ---- 新增图块：在图纸上拖动画框 ----
+  function cancelDraw(){
+    const l=stage.querySelector('.brDrawLayer'); if(l) l.remove();
+    cur.drawing=false;
+  }
+  function startDraw(){
+    cancelDraw();
+    cur.drawing=true;
+    const layer=document.createElement('div');
+    layer.className='brDrawLayer';
+    layer.style.cssText='position:absolute;inset:0;z-index:5;cursor:crosshair;touch-action:none;';
+    let sx=0, sy=0, rect=null;
+    layer.addEventListener('pointerdown', e=>{
+      e.preventDefault(); e.stopPropagation();
+      const r=stage.getBoundingClientRect(); sx=e.clientX; sy=e.clientY;
+      rect=document.createElement('div');
+      rect.style.cssText='position:absolute;border:2px dashed #22c55e;background:rgba(34,197,94,.15);pointer-events:none;';
+      layer.appendChild(rect);
+      try{ layer.setPointerCapture(e.pointerId); }catch(_){}
+    });
+    layer.addEventListener('pointermove', e=>{
+      if(!rect) return;
+      const r=stage.getBoundingClientRect();
+      const x0=Math.min(sx,e.clientX)-r.left, y0=Math.min(sy,e.clientY)-r.top;
+      const w=Math.abs(e.clientX-sx), h=Math.abs(e.clientY-sy);
+      rect.style.left=(x0/r.width*100)+'%'; rect.style.top=(y0/r.height*100)+'%';
+      rect.style.width=(w/r.width*100)+'%'; rect.style.height=(h/r.height*100)+'%';
+    });
+    function finish(e){
+      if(!rect){ return; }
+      const r=stage.getBoundingClientRect();
+      const nx=Math.min(sx,e.clientX)-r.left, ny=Math.min(sy,e.clientY)-r.top;
+      const nw=Math.abs(e.clientX-sx)/r.width, nh=Math.abs(e.clientY-sy)/r.height;
+      cancelDraw();
+      if(nw<0.02||nh<0.02){ toast('区域太小，已取消新增'); return; }
+      addBlock(Math.max(0,nx/r.width), Math.max(0,ny/r.height), Math.min(1,nw), Math.min(1,nh));
+    }
+    layer.addEventListener('pointerup', finish);
+    layer.addEventListener('pointercancel', ()=>{ cancelDraw(); });
+    stage.appendChild(layer);
+    toast('在图纸上拖动绘制新图块区域');
+  }
+  function addBlock(nx,ny,nw,nh){
+    const maxIdx = st.blocks.reduce((m,b)=>Math.max(m, b.blockIndex||0), 0);
+    const name = '新块'+(activeBlocks().length+1);
+    st.blocks.push({ blockIndex:maxIdx+1, name, pageIndex:cur.page,
+      norm:[nx,ny,nw,nh], hasMarking:true, emptyReason:'', lowConf:false, elements:[], _deleted:false, _isNew:true });
+    cur.sel = activeBlocks().length-1;
+    render();
+    toast('已新增「'+name+'」，保存后将自动重新提取该块内容');
+  }
+
   function renderSide(){
     const ab = activeBlocks();
-    let html = `<div style="font-weight:700;margin-bottom:6px;color:#fff;">图块列表（${ab.length}）</div>`;
+    sideTitle.textContent = '图块列表（'+ab.length+'）';
+    let html = '';
     if(!ab.length) html += '<div style="opacity:.7">已全部删除，保存将报错（至少保留 1 块）。</div>';
+    if(cur.sel<0 && ab.length) html += '<div style="opacity:.7;margin-bottom:6px">点击图纸上的块或下方列表选择；点「＋ 新增图块」可在图纸上绘制新块。</div>';
     ab.forEach((b, idx)=>{
       const parts = b.elements.filter(e=>e.participate).length;
       const imgs = b.elements.filter(e=>e.kind==='qr'||e.kind==='icon').length;
       html += `<div data-idx="${idx}" style="border:1px solid ${cur.sel===idx?'#ffd54f':'rgba(255,255,255,.18)'};border-radius:8px;padding:6px 8px;margin-bottom:6px;cursor:pointer;background:${cur.sel===idx?'rgba(255,213,79,.08)':'transparent'}">
         <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
           <b style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${esc(b.name||('#'+b.blockIndex))}</b>
-          <span style="flex:none;font-size:10px;color:${b.hasMarking?'#9ccc65':'#b0bec5'}">${b.hasMarking?'参与打标':'空块'}</span>
+          <span style="flex:none;font-size:10px;color:${b.hasMarking?'#9ccc65':'#b0bec5'}">${b.hasMarking?'参与打标':'空块'}${b._isNew?' · 新':''}</span>
         </div>
         <div style="opacity:.7;margin-top:2px;">参与 ${parts} · 图标/QR ${imgs}${b.lowConf?' · ⚠️低置信':''}</div>
       </div>`;
     });
-    // 选中详情
     if(cur.sel>=0 && cur.sel<ab.length){
       const b = ab[cur.sel];
       const els = b.elements.map(e=>{
@@ -2003,11 +2660,11 @@ async function openBlockReview(id){
       html += `<div style="margin-top:10px;border-top:1px solid rgba(255,255,255,.15);padding-top:8px;">
         <div style="font-weight:700;color:#fff;margin-bottom:5px;">选中块详情</div>
         <label style="display:block;font-size:11px;opacity:.8;margin-bottom:3px;">名称</label>
-        <input id="brName" value="${esc(b.name)}" style="width:100%;padding:5px;border-radius:6px;border:1px solid #555;background:#222;color:#fff;font-size:12px;box-sizing:border-box;" />
+        <input id="brName" value="${esc(b.name)}" style="width:100%;padding:8px;border-radius:6px;border:1px solid #555;background:#222;color:#fff;font-size:13px;box-sizing:border-box;" />
         <label style="display:flex;align-items:center;gap:6px;margin:8px 0;cursor:pointer;">
           <input type="checkbox" id="brHas" ${b.hasMarking?'checked':''}> 参与打标（取消勾选 = 标记为空块，复核时强制判空）</label>
         <div style="font-size:11px;opacity:.8;margin:4px 0 2px;">元素（${b.elements.length}）</div>
-        ${els || '<div style="opacity:.6">无元素</div>'}
+        ${els || '<div style="opacity:.6">无元素'+(b._isNew?'（新增块，保存后自动重新提取）':'')+'</div>'}
         <button class="btn ghost sm" id="brDel" style="color:#fff;margin-top:8px;background:rgba(220,38,38,.25);border-color:#dc2626;">🗑 删除此块</button>
       </div>`;
     }
@@ -2023,7 +2680,9 @@ async function openBlockReview(id){
     if(delEl) delEl.onclick = ()=>{ const b=ab[cur.sel]; if(b){ b._deleted=true; cur.sel=-1; render(); } };
   }
 
-  ov.querySelector('#brClose').onclick = ()=>{ ov.remove(); _brState=null; };
+  ov.querySelector('#brFold').onclick = ()=>{ cur.folded=!cur.folded; applyLayout(); };
+  ov.querySelector('#brAdd').onclick = ()=>{ if(cur.folded){ cur.folded=false; applyLayout(); } startDraw(); };
+  ov.querySelector('#brClose').onclick = ()=>{ _ovRequestClose('ov-block-review'); };
   ov.querySelector('#brSave').onclick = async ()=>{
     const ab = activeBlocks();
     if(ab.length===0){ toast('至少保留 1 个图块'); return; }
@@ -2037,7 +2696,6 @@ async function openBlockReview(id){
       const r = await (await fetch('api/drawingsv2/profiles/'+id+'/blocks/override',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)})).json();
       if(r && r.ok){
         toast('已保存并重抽取（块 '+((r.nBlocks??r.blocks??0))+'）');
-        // 重新拉取刷新
         const nd = await (await fetch('api/drawingsv2/profiles/'+id+'/blocks?hasMarkingOnly=false&withElements=true')).json();
         st.blocks = (nd.blocks||[]).map(b=>({
           blockIndex:b.blockIndex, name:b.name||'', pageIndex:(typeof b.pageIndex==='number')?b.pageIndex:0,
@@ -2045,7 +2703,7 @@ async function openBlockReview(id){
           hasMarking:!!b.hasMarking, emptyReason:b.emptyReason||'', lowConf:!!b.lowConf,
           elements:(b.elements||[]).map(e=>({kind:e.kind||'',text:e.text||'',participate:!!e.participate,ocrConf:(e.ocrConf??null),norm:e.norm})), _deleted:false
         }));
-        cur.sel=-1; render();
+        cur.sel=-1; st._snapshot = JSON.stringify((st.blocks||[]).map(function(b){ return {blockIndex:b.blockIndex, hasMarking:b.hasMarking, name:b.name, norm:b.norm, _deleted:b._deleted}; })); render();
       } else { toast('保存失败：'+((r&&r.error)||'未知')); }
     }catch(e){ toast('保存失败：'+(e.message||e)); }
     finally{ btn.disabled=false; btn.textContent='💾 保存图块'; }
@@ -2054,7 +2712,7 @@ async function openBlockReview(id){
     const btn = ov.querySelector('#brConfirm'); btn.disabled=true; btn.textContent='复核中…';
     try{
       const r = await (await fetch('api/drawingsv2/profiles/'+id+'/review',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({reviewedBy:'h5-block-review',note:'逻辑图块复核确认'})})).json();
-      if(r && r.ok){ toast('已复核通过'); ov.remove(); _brState=null; const tb=$('#toolBody'); if(tb) renderProfilesPanel(tb); }
+      if(r && r.ok){ toast('已复核通过'); _ovRequestClose('ov-block-review'); const tb=$('#toolBody'); if(tb) renderProfilesPanel(tb); }
       else { toast('复核失败：'+((r&&r.error)||'未知')); }
     }catch(e){ toast('复核失败：'+(e.message||e)); }
     finally{ btn.disabled=false; btn.textContent='✓ 复核通过'; }
@@ -2063,20 +2721,31 @@ async function openBlockReview(id){
   if(pages.length>1){
     toast('检测到多页图纸，本弹窗单页复核（当前页 '+cur.page+'）；多页调整请到服务端处理');
   }
+  applyLayout();
   await loadPreview();
   render();
+}
+
+// 复核弹窗脏数据守卫：与打开时快照比对，有改动则二次确认（返回 Promise<boolean>）
+function brDirtyGuard(){
+  if(!_brState) return true;
+  var cur = JSON.stringify((_brState.blocks||[]).map(function(b){ return {blockIndex:b.blockIndex, hasMarking:b.hasMarking, name:b.name, norm:b.norm, _deleted:b._deleted}; }));
+  if(cur === (_brState._snapshot||'')) return true;   // 无改动
+  return new Promise(function(res){ _ovConfirm('有未保存的修改，确认放弃？', res); });
 }
 
 // ---- 访问地址 ----
 async function renderAddr(){
   const box = $('#menuBody');
   const n = await loadNet();
-  if(!n){ box.innerHTML='<div class="empty">访问地址获取失败</div>'; return; }
-  let html = '<div class="meta-line">本机即服务端，可通过以下地址访问：</div>';
+  if(!n){ box.innerHTML='<div class="menu-back" id="menuBack">‹ 返回</div><div class="empty">访问地址获取失败</div>'; const mb=$('#menuBack'); if(mb) mb.onclick=()=>_navBack(); return; }
+  let html = '<div class="menu-back" id="menuBack">‹ 返回</div>';
+  html += '<div class="meta-line">本机即服务端，可通过以下地址访问：</div>';
   html += `<div class="addr-row"><div style="flex:1;min-width:0"><span class="tag lan">内网</span><div class="addr-url" id="lanUrl">${esc(n.internalBaseUrl)}</div></div><button class="btn ghost sm" data-copy="lan">复制</button></div>`;
   if(n.hasExternal) html += `<div class="addr-row"><div style="flex:1;min-width:0"><span class="tag ext">外网</span><div class="addr-url" id="extUrl">${esc(n.externalBaseUrl)}</div></div><button class="btn ghost sm" data-copy="ext">复制</button></div>`;
   else html += `<div class="meta-line" style="opacity:.7">外网未配置（用隧道工具填入 External:BaseUrl 即可）</div>`;
   box.innerHTML = html;
+  const mb=$('#menuBack'); if(mb) mb.onclick=()=>_navBack();
   box.querySelectorAll('[data-copy]').forEach(b=> b.onclick=async()=>{
     const url = $('#'+(b.dataset.copy==='lan'?'lanUrl':'extUrl')).textContent;
     try{ await navigator.clipboard.writeText(url); toast('已复制'); }
@@ -2086,27 +2755,29 @@ async function renderAddr(){
 
 // ---- 关于 ----
 function renderAbout(){
-  let html = '<div class="meta-line">平台底座 · 本地端处理并保存数据 · 手机 H5 连接读取交换 · 可扩展即插即用</div>';
+  let html = '<div class="menu-back" id="menuBack">‹ 返回</div>';
+  html += '<div class="meta-line">平台底座 · 本地端处理并保存数据 · 手机 H5 连接读取交换 · 可扩展即插即用</div>';
   html += '<div class="meta-line" style="margin-top:10px;font-weight:600;color:var(--txt);">已加载模块</div>';
   if(!modulesCache || !modulesCache.length){ html += '<div class="empty">暂无模块</div>'; }
   else html += '<div class="mod-list">'+modulesCache.map(m=>`<div class="mod-item"><span class="mod-ic">${esc(m.icon)}</span><span>${esc(m.name)}</span></div>`).join('')+'</div>';
   $('#menuBody').innerHTML = html;
+  const mb = $('#menuBack'); if(mb) mb.onclick = ()=> _navBack();
 }
 
-async function renderUsage(){
-  const body = $('#menuBody');
+async function renderUsage(host){
+  const body = host || $('#menuBody');
   body.innerHTML = `<div class="menu-back" id="menuBack">‹ 返回</div>
     <div style="font-size:14px;font-weight:700;color:var(--txt);margin-bottom:10px;">📋 使用记录（最近 30 条）</div>
     <div id="usagePanel"><div class="unbind-empty" style="padding:60px 0">加载中…</div></div>`;
-  $('#menuBack').onclick = ()=>{ body.classList.add('hide'); body.innerHTML=''; $('#menuList').style.display=''; };
+  $('#menuBack').onclick = ()=> _navBack();
   const log = await unbindGetUsageLog();
   const panel = $('#usagePanel');
   if (panel) unbindRenderUsageLog(panel, log);
 }
 
 // ---- 解绑账号：录入/状态/手动刷新（加密保存 + 自动续期）----
-function renderUnbindAuth(){
-  const body = $('#menuBody');
+function renderUnbindAuth(host){
+  const body = host || $('#menuBody');
   body.innerHTML = `<div class="menu-back" id="menuBack">‹ 返回</div>
     <div style="font-size:14px;font-weight:700;color:var(--txt);margin-bottom:10px;">🔑 解绑账号（自动续期）</div>
     <div class="meta-line" style="margin-bottom:12px;opacity:.85;line-height:1.6;">录入目标系统账号密码，平台将<b>加密保存于本机</b>，并在令牌到期前自动重新登录换发，无需再手动替换。仅本机可录入。</div>
@@ -2120,7 +2791,7 @@ function renderUnbindAuth(){
     </div>
     <div class="meta-line" style="margin-top:14px;">当前状态：<span id="uaStatus">加载中…</span></div>
     <button class="btn ghost" id="uaRefresh" style="width:100%;margin-top:8px;">🔄 立即刷新令牌</button>`;
-  $('#menuBack').onclick = ()=>{ body.classList.add('hide'); body.innerHTML=''; $('#menuList').style.display=''; };
+  $('#menuBack').onclick = ()=> _navBack();
   // 加载当前状态
   fetch('api/unbind/auth-status').then(r=>r.json()).then(s=>{
     if(s.hasCredentials){
@@ -2161,7 +2832,7 @@ function renderAddPanel(body){
 
     <div class="card" style="padding:16px;margin-bottom:14px;">
       <h3 style="margin-top:0;">📥 上传图纸（V2 引擎）</h3>
-      <div class="meta-line" style="margin-bottom:10px;opacity:.8;">支持多选 PDF：上传后自动解析建档并<b>后台抽取逻辑图块</b>（约 0.5~1 分钟/张）；新图纸为「待复核」状态，<b>复核通过后</b>方可拍照比对</div>
+      <div class="meta-line" style="margin-bottom:10px;opacity:.8;">支持多选 PDF：上传后自动解析建档并<b>后台抽取逻辑图块</b>（约 0.5~1 分钟/张）；新图纸为「待复核」状态，<b>复核通过后</b>方可拍照比对。<b>若存在同名图纸</b>，会逐条弹出人工复核，由你选择「去重（丢弃新图）」或「覆盖（新图替换旧图并重走完整流程）」。</div>
       <label class="btn" style="cursor:pointer;">
         📄 选择 PDF 文件上传
         <input type="file" id="addFiles" accept="application/pdf,.pdf" multiple style="display:none;" />
@@ -2171,38 +2842,101 @@ function renderAddPanel(body){
 
     <div class="card" style="padding:16px;">
       <h3 style="margin-top:0;">🔄 同步文件夹（V2 引擎）</h3>
-      <div class="meta-line" style="margin-bottom:10px;opacity:.8;">把已放在本机图纸存放文件夹（E:\\生产打标效果图）里的 PDF 一键入库（库中已有的按内容去重跳过，只增不删），新增图纸自动入队抽取逻辑图块</div>
+      <div class="meta-line" style="margin-bottom:10px;opacity:.8;">把已放在本机图纸存放文件夹（E:\\生产打标效果图）里的 PDF 一键入库；<b>名称不重复</b>的自动新增并入队抽取逻辑图块，<b>名称重复</b>的逐条弹出人工复核（去重 / 覆盖），既不静默跳过也不自动覆盖</div>
       <button class="btn ghost" id="btnSync">🔄 扫描并同步</button>
       <div class="meta-line" id="syncMsg" style="margin-top:10px;"></div>
     </div>
   `;
-  $('#addBack').onclick = ()=>{ box.classList.add('hide'); box.innerHTML=''; $('#toolList').style.display=''; $('#toolTitle').textContent='管理'; };
+  $('#addBack').onclick = ()=> _navBack();
   $('#addFiles').onchange = onAddFiles;
   $('#btnSync').onclick = doSync;
 }
 // 2026-09-29 阶段三：上传/同步切 V2（/profiles/import 单请求多文件、/profiles/sync）。
 // V2 import 端点 foreach Form.Files（字段名 file），一次请求可带多张；响应 {count, results:[{profileId,fileName,drawingKey,error}]}。
+// 逐条人工复核弹窗：同名图纸「去重 / 覆盖」。
+// 返回 Promise<'dedupe'|'overwrite'>；点遮罩/按 Esc 视为「去重」（保守默认，绝不误覆盖）。
+function askDupAction(fileName, dupProfileId){
+  return new Promise(resolve=>{
+    let decided = false;
+    const done = v=>{ if(decided) return; decided=true; document.removeEventListener('keydown', onKey); _ovRequestClose('ov-dup'); resolve(v); };
+    const onKey = e=>{ if(e.key==='Escape') done('dedupe'); };
+    const ov = document.createElement('div');
+    ov.style.cssText='position:fixed;inset:0;z-index:10001;background:rgba(0,0,0,.72);display:flex;align-items:center;justify-content:center;padding:14px';
+    ov.innerHTML = `
+      <div style="max-width:420px;width:100%;background:var(--bg,#fff);border:1px solid var(--bd,#ddd);border-radius:14px;padding:16px;box-shadow:0 8px 30px rgba(0,0,0,.3)">
+        <div style="font-weight:800;font-size:14px;">⚠️ 图纸名称重复</div>
+        <div class="meta-line" style="margin-top:8px;font-size:12px;line-height:1.6;">
+          <b>${esc(fileName||'?')}</b><br>
+          库中已有同名图纸${dupProfileId?`（档案 #${esc(String(dupProfileId))}）`:''}。请选择处理方式：
+        </div>
+        <div style="margin-top:12px;border:1px solid var(--bd,#ddd);border-radius:10px;padding:10px;">
+          <div style="font-weight:700;font-size:12.5px;">🧹 去重（丢弃新图纸）</div>
+          <div class="meta-line" style="margin-top:3px;font-size:11.5px;opacity:.8;">保留库中旧图纸不变，新上传的这份直接丢弃，不建档。</div>
+        </div>
+        <div style="margin-top:8px;border:1px solid #d97706;border-radius:10px;padding:10px;background:rgba(217,119,6,.06)">
+          <div style="font-weight:700;font-size:12.5px;color:#b45309;">♻️ 覆盖（用新图纸替换旧图纸）</div>
+          <div class="meta-line" style="margin-top:3px;font-size:11.5px;opacity:.8;">以新图纸为准替换旧文件，并<b>重走完整新增流程</b>：重新解析建档 + 重新抽取逻辑图块（新档案为「待复核」）。<br>注：旧档案的比对历史会保留，不做物理删除。</div>
+        </div>
+        <div style="display:flex;gap:8px;margin-top:14px;">
+          <button type="button" class="btn" id="dupSkip" style="flex:1">🧹 去重</button>
+          <button type="button" class="btn" id="dupOver" style="flex:1;background:#b45309;border:none;">♻️ 覆盖</button>
+        </div>
+      </div>`;
+    document.body.appendChild(ov);
+    _ovRegister('ov-dup', ov, { onClose: function(){ ov.remove(); } });
+    ov.querySelector('#dupSkip').onclick = ()=>done('dedupe');
+    ov.querySelector('#dupOver').onclick = ()=>done('overwrite');
+    ov.addEventListener('click', e=>{ if(e.target===ov) done('dedupe'); });
+    document.addEventListener('keydown', onKey);
+  });
+}
+// 把服务端 results 渲染成图文汇总（区分 新增/已覆盖/已去重/待复核/失败）
+function importResultHTML(results, r){
+  const rows = results.map(x=>{
+    if(x.error) return `❌ ${esc(x.fileName||'?')}：${esc(x.error)}`;
+    if(x.status==='deduplicated') return `🧹 ${esc(x.fileName||'?')}：已去重（丢弃新图纸，旧图纸不变）`;
+    if(x.status==='replaced') return `♻️ ${esc(x.fileName||'?')}：已覆盖旧图纸并重建档案 #${esc(String(x.profileId))}（后台重新抽取逻辑图块）`;
+    if(x.status==='duplicate') return `⏸ ${esc(x.fileName||'?')}：同名待人工复核`;
+    return `✅ ${esc(x.fileName||'?')} 已建档（档案 #${esc(String(x.profileId))}，后台抽取逻辑图块中）`;
+  });
+  const ok = results.filter(x=>!x.error && x.status!=='deduplicated').length;
+  const dd = results.filter(x=>x.status==='deduplicated').length;
+  const bad = results.filter(x=>x.error).length;
+  return `✅ 完成 <b>${ok}</b> 张` + (dd?` · 🧹 去重 ${dd} 张`:'') + (bad?` · ⚠️ 失败 ${bad} 张`:'') +
+    (Number(r&&r.needReview)>0?` · ⏸ 待复核 ${Number(r.needReview)} 张`:'') +
+    `<div class="meta-line" style="margin-top:6px;opacity:.85;">${rows.join('<br>')}</div>` +
+    (ok?`<div class="meta-line" style="margin-top:6px;color:#d97706;">新/覆盖图纸为「待复核」状态：抽取完成后到「管理 → 图纸档案」复核通过，方可拍照比对。</div>`:'');
+}
+// 上传 + 同名逐条复核（两轮：首轮 dup=prompt 收集同名项 → 逐条弹窗 → 次轮带 decisions 提交）
 async function onAddFiles(e){
-  const files = e.target.files;
-  if(!files || !files.length){ return; }
+  const files = Array.from(e.target.files||[]);
+  if(!files.length){ return; }
   const msg = $('#addMsg');
   const upInput = $('#addFiles');
   upInput.disabled = true;
-  msg.innerHTML = `<span class="spinner"></span> 上传解析中（共 ${files.length} 张，建档约 3~8 秒/张）…`;
-  const fd = new FormData();
-  for(const f of files){ fd.append('file', f); }
+  const post = async (fd)=> (await fetch('api/drawingsv2/profiles/import',{method:'POST',body:fd})).json();
   try{
-    const r = await (await fetch('api/drawingsv2/profiles/import',{method:'POST',body:fd})).json();
-    const results = r.results||[];
-    const ok = results.filter(x=>!x.error);
-    const bad = results.filter(x=>x.error);
-    const lines = results.map(x=> x.error
-      ? `❌ ${esc(x.fileName||'?')}：${esc(x.error)}`
-      : `✅ ${esc(x.fileName||'?')} 已建档（后台抽取逻辑图块中，可在「图纸档案」看进度）`);
-    msg.innerHTML = `✅ 成功 <b>${ok.length}</b> 张` + (bad.length?` · ⚠️ 失败 ${bad.length} 张`:'') +
-      `<div class="meta-line" style="margin-top:6px;opacity:.85;">${lines.join('<br>')}</div>` +
-      (ok.length?`<div class="meta-line" style="margin-top:6px;color:#d97706;">新图纸为「待复核」状态：抽取完成后到「管理 → 图纸档案」复核通过，方可拍照比对。</div>`:'');
-    toast(`已导入 ${ok.length} 张图纸`);
+    msg.innerHTML = `<span class="spinner"></span> 上传解析中（共 ${files.length} 张，建档约 3~8 秒/张）…`;
+    const fd = new FormData();
+    for(const f of files){ fd.append('file', f); }
+    let r = await post(fd);
+    // 同名项逐条人工复核（去重/覆盖），再按决定重新提交（最多 50 轮，防异常循环）
+    let guard = 0;
+    while(Number(r.needReview)>0 && guard++ < 50){
+      const decisions = {};
+      for(const x of (r.results||[])){
+        if(x.status!=='duplicate') continue;
+        decisions[x.fileName] = await askDupAction(x.fileName, x.duplicateOfProfileId);
+      }
+      if(!Object.keys(decisions).length) break;
+      msg.innerHTML = `<span class="spinner"></span> 按人工复核结果处理中…`;
+      const fd2 = new FormData();
+      for(const f of files){ fd2.append('file', f); }
+      fd2.append('decisions', JSON.stringify(decisions));
+      r = await post(fd2);
+    }
+    msg.innerHTML = importResultHTML(r.results||[], r);
+    toast(`已处理 ${files.length} 张图纸`);
   }catch(err){
     msg.textContent = '❌ 上传失败：'+(err.message||err);
   }finally{
@@ -2210,23 +2944,39 @@ async function onAddFiles(e){
   }
   e.target.value='';
 }
+// 同步文件夹：同名逐条复核（去重=跳过该文件，覆盖=重走完整流程）
 async function doSync(){
   const msg = $('#syncMsg');
   const btn = $('#btnSync');
   btn.disabled = true;
-  msg.innerHTML = '<span class="spinner"></span> 扫描中…';
+  const call = async (decisions)=>{
+    const opt = {method:'POST'};
+    if(decisions){ opt.headers = {'Content-Type':'application/json'}; opt.body = JSON.stringify({decisions}); }
+    return (await fetch('api/drawingsv2/profiles/sync',opt)).json();
+  };
   try{
-    const r = await (await fetch('api/drawingsv2/profiles/sync',{method:'POST'})).json();
-    msg.innerHTML = `✅ 新增 <b>${Number(r.added)||0}</b> 张 · 跳过 <b>${Number(r.skipped)||0}</b> 张` +
+    msg.innerHTML = '<span class="spinner"></span> 扫描中…';
+    let r = await call(null);
+    let guard = 0;
+    while(Number(r.duplicateCount)>0 && guard++ < 50){
+      const decisions = {};
+      for(const d of (r.duplicates||[])){
+        decisions[d.drawingKey] = await askDupAction(d.fileName, d.profileId);
+      }
+      if(!Object.keys(decisions).length) break;
+      msg.innerHTML = '<span class="spinner"></span> 按人工复核结果处理中…';
+      r = await call(decisions);
+    }
+    msg.innerHTML = `✅ 新增 <b>${Number(r.added)||0}</b> 张 · 🧹 去重 <b>${Number(r.skipped)||0}</b> 张` +
+      (Number(r.duplicateCount)>0?` · ⏸ 仍待复核 ${Number(r.duplicateCount)} 张`:'') +
       ((Number(r.added)||0)>0?'<div class="meta-line" style="margin-top:6px;color:#d97706;">新增图纸自动入队抽取逻辑图块，复核通过后可比对。</div>':'');
     toast(`同步完成：新增 ${r.added} 张`);
   }catch(err){
-    msg.textContent = '❌ 同步失败：'+(err.message||err);
+    msg.innerHTML = '❌ 同步失败：'+(err.message||err);
   }finally{
     btn.disabled = false;
   }
 }
-
 // ---- 图纸档案（V2）面板（管理 次级菜单内）：档案清单 + 抽取状态 + draft 一键复核 ----
 // 复核口径与后端门禁一致：GET /profiles/{id}/review 取全量 marks → POST items 全 confirmed → status=reviewed 放行比对。
 function renderProfilesPanel(body){
@@ -2235,7 +2985,7 @@ function renderProfilesPanel(body){
     <div class="meta-line" style="font-weight:600;color:var(--txt);margin-bottom:10px;">图纸档案（V2）</div>
     <div class="meta-line" style="opacity:.75;margin-bottom:10px;">「待复核」档案在复核通过前不可拍照比对（生产防呆门禁）；「抽取中/失败」表示逻辑图块 OCR 进度。</div>
     <div class="card" id="pfList" style="padding:12px;"><div class="meta-line"><span class="spinner"></span> 加载中…</div></div>`;
-  $('#pfBack').onclick = ()=>{ body.classList.add('hide'); body.innerHTML=''; $('#toolList').style.display=''; $('#toolTitle').textContent='管理'; };
+  $('#pfBack').onclick = ()=> _navBack();
   const load = async ()=>{
     const box = $('#pfList'); if(!box) return;
     box.innerHTML='<div class="meta-line"><span class="spinner"></span> 加载中…</div>';
@@ -2273,27 +3023,34 @@ function renderProfilesPanel(body){
 
 // ---- 更多 抽屉 ----
 function openDrawer(){
+  if(_navStack.length > 1){ toast('返回首页后可打开"更多"'); return; }   // 更多=平台级，模块内屏蔽
+  if(_ovIsOpen() && _ovTop().id==='ov-drawer') return;
   $('#menuOverlay').classList.add('show');
   $('#drawer').classList.add('show');
+  _ovRegister('ov-drawer', $('#drawer'), { onClose: closeDrawerDom });
 }
-function closeDrawer(){
+function closeDrawerDom(){
   $('#menuOverlay').classList.remove('show');
   $('#drawer').classList.remove('show');
-  // 收起内容，回到菜单列表
   $('#menuBody').classList.add('hide');
   $('#menuBody').innerHTML='';
   $('#menuList').style.display='';
 }
+function closeDrawer(){ _ovRequestClose('ov-drawer'); }
 function showMenuContent(act){
+  // 登记子级返回：物理/手势/自定义返回钮均优先收起本子级（恢复菜单列表），而非关闭整个抽屉
+  _openSub('ov-drawer', 'menu-' + act, function(){
+    const body = $('#menuBody'); if(body){ body.classList.add('hide'); body.innerHTML=''; }
+    $('#menuList').style.display='';
+  });
   $('#menuList').style.display='none';
   const body = $('#menuBody');
   body.classList.remove('hide');
   body.innerHTML = `<div class="menu-back" id="menuBack">‹ 返回</div>`;
-  $('#menuBack').onclick = ()=>{ body.classList.add('hide'); body.innerHTML=''; $('#menuList').style.display=''; };
+  $('#menuBack').onclick = ()=> _navBack();
   if(act==='usage') renderUsage();
   else if(act==='addr') renderAddr();
   else if(act==='about') renderAbout();
-  else if(act==='unbindauth') renderUnbindAuth();
 }
 
 // ---- 管理 次级菜单（首页图标，含 添加图纸 + 历史记录）----
@@ -2306,25 +3063,30 @@ function openToolSheet(){
     <div class="menu-item" data-act="add">📥 添加图纸</div>
     <div class="menu-item" data-act="profiles">🗂 图纸档案（V2）</div>
     <div class="menu-item" data-act="history">🕑 历史记录</div>`;
-  list.querySelector('[data-act=add]').onclick = ()=>{
-    list.style.display='none';
-    body.classList.remove('hide');
-    $('#toolTitle').textContent='添加图纸';
-    renderAddPanel(body);
-  };
-  list.querySelector('[data-act=profiles]').onclick = ()=>{
-    list.style.display='none';
-    body.classList.remove('hide');
-    $('#toolTitle').textContent='图纸档案（V2）';
-    renderProfilesPanel(body);
-  };
-  list.querySelector('[data-act=history]').onclick = ()=>{ closeToolSheet(); _navPush('drawings-history','历史记录', openHistoryView, null); openHistoryView(); };
+  list.querySelector('[data-act=add]').onclick = ()=> _toolOpenSub('add');
+  list.querySelector('[data-act=profiles]').onclick = ()=> _toolOpenSub('profiles');
+  list.querySelector('[data-act=history]').onclick = ()=>{ _navReplace('drawings-history','历史记录', openHistoryView); openHistoryView(); };
   $('#toolOverlay').classList.add('show');
   $('#toolSheet').classList.add('show');
+  _ovRegister('ov-tool', $('#toolSheet'), { onClose: closeToolSheetDom });
 }
-function closeToolSheet(){
+function closeToolSheetDom(){
   $('#toolSheet').classList.remove('show');
   $('#toolOverlay').classList.remove('show');
+}
+function closeToolSheet(){ _ovRequestClose('ov-tool'); }
+// 在「管理」弹层内打开子视图（添加图纸/图纸档案）：登记子级返回，
+// 使返回优先收起本子视图（恢复工具列表），而非关闭整个「管理」弹层。
+function _toolOpenSub(key){
+  _openSub('ov-tool', 'tool-' + key, function(){
+    $('#toolList').style.display='';
+    const b=$('#toolBody'); if(b){ b.classList.add('hide'); b.innerHTML=''; }
+    $('#toolTitle').textContent='管理';
+  });
+  $('#toolList').style.display='none';
+  const b=$('#toolBody'); b.classList.remove('hide');
+  $('#toolTitle').textContent = key==='add' ? '添加图纸' : '图纸档案（V2）';
+  if(key==='add') renderAddPanel(b); else renderProfilesPanel(b);
 }
 
 // ---- 维修解绑：相机扫码（原生 BarcodeDetector，无需外部库）----
@@ -2863,7 +3625,7 @@ function _fillScanResult(code,targetId){
   const el=document.getElementById(targetId || _scanTarget);
   if(el) el.value=val;
   toast('已识别：'+(val.length>24?val.slice(0,24)+'…':val));
-  closeScan();
+  _ovRequestClose('ov-scan');
 }
 async function scanCapture(){
   if(!_scanStream || !_scanDet){ toast('相机未就绪，请稍后再试'); return; }
@@ -2903,6 +3665,7 @@ async function openScan(targetId){
   _setScanMsg('将二维码/条码放入框内…');
   if(capBtn){ capBtn.disabled=false; capBtn.onclick=scanCapture; }
   modal.classList.add('show');
+  _ovRegister('ov-scan', modal, { onClose: closeScan });
   try{
     // 安卓：尽量要后置摄像头、高分辨率、连续对焦
     _scanStream=await navigator.mediaDevices.getUserMedia({
@@ -2949,6 +3712,9 @@ function closeScan(){
 
 // ---- 事件绑定 ----
 $('#btnMore').onclick = openDrawer;
+$('#btnMoreModule').onclick = openModuleMore;
+$('#modMoreClose').onclick = ()=> _ovRequestClose('ov-mod-more');
+$('#modMoreOverlay').onclick = ()=> _ovRequestClose('ov-mod-more');
 $('#menuClose').onclick = closeDrawer;
 $('#menuOverlay').onclick = closeDrawer;
 $('#toolClose').onclick = closeToolSheet;
@@ -2956,8 +3722,8 @@ $('#toolOverlay').onclick = closeToolSheet;
 $('#menuList').querySelectorAll('.menu-item').forEach(el=>{
   el.onclick = ()=> showMenuContent(el.dataset.act);
 });
-$('#sheetClose').onclick = closeSheet;
-$('#overlay').onclick = closeSheet;
+$('#sheetClose').onclick = ()=> _ovRequestClose('ov-sheet');
+$('#overlay').onclick = overlayTapClose;
 bindSearch($('#pickerSearch'), $('#pickerList'), onPick);
 
 // ---- 不良履历查询模块渲染器 ----
@@ -2965,7 +3731,8 @@ let dhMonths = [];              // meta 月份缓存
 let dhLastQuery = null;         // {model, month} 供删除后重查
 let dhBatchPreview = null;      // 批量导入预览结果（确认后真实导入用）
 let dhBatchFile = null;
-let dhSelected = new Set();      // 当前查询结果中勾选的条目：数据行索引（单 Sheet 汇总表）
+let dhSelected = new Set();      // 当前查询中勾选的条目：行稳定键 rowKey（内容派生、不可变）
+let dhVersion = '';               // 最近一次查询返回的全表版本号（乐观锁，删除时回传原子校验）
 let dhPageNonce = Date.now();    // 图片 URL 缓存破坏符（每页加载一次，绕过陈旧缓存条目）
 
 function dhAPI(path){ return 'api/defecthistory/' + path; }
@@ -3093,6 +3860,7 @@ function dhImgUrl(row, i, thumb){
 function dhRenderQueryResult(box, r){
   const total = r.total || 0;
   const rows = r.rows || [];
+  dhVersion = r.version || '';
   if(total === 0){ box.innerHTML = '<div class="empty">未找到匹配记录</div>'; dhSelected.clear(); return; }
   // 批量删除工具栏（始终渲染，0 条也可点全选清理）
   let html = `<div class="dh-batch-bar">
@@ -3112,7 +3880,7 @@ function dhRenderQueryResult(box, r){
     html += `<div class="card" style="padding:14px;">
       <h3 style="font-size:15px;margin-bottom:10px;">📅 ${esc(m)} <span class="tag ok">${g.length} 条</span></h3>`;
     g.forEach(row => {
-      const key = String(row.row);   // 单 Sheet 汇总表：key = 数据行索引
+      const key = String(row.rowKey || row.row);   // 稳定键 rowKey（内容派生；删除时据此在事务内反解当前行号，不会过期）
       allKeys.push(key);
       html += `<div class="dh-row" data-key="${key}">
         <input type="checkbox" class="dh-cb" data-key="${key}" aria-label="选择此行"/>
@@ -3131,6 +3899,8 @@ function dhRenderQueryResult(box, r){
     html += `</div>`;
   });
   box.innerHTML = html;
+  // 软键盘可能遮挡结果，渲染后把结果区滚入可视区
+  setTimeout(() => { try{ box.scrollIntoView({behavior:'smooth', block:'nearest'}); }catch(e){} }, 60);
 
   // 图片：加载中 spinner → 成功显示 / 失败占位可重试；点击放大
   box.querySelectorAll('.dh-img-wrap').forEach(wrap => {
@@ -3199,25 +3969,22 @@ function dhUpdateBatchBar(box, allKeys){
 }
 
 async function dhBatchDelete(){
-  // 单 Sheet 汇总表：key = 数据行索引
-  const items = Array.from(dhSelected).map(k => ({ row: parseInt(k, 10) }));
-  if (items.length === 0) return;
-  const preview = items.slice(0, 3).map(i => '第' + (i.row + 1) + '行').join('\n');
-  const more = items.length > 3 ? '\n... 等共 ' + items.length + ' 条' : '';
-  if (!confirm('确定批量删除这 ' + items.length + ' 条不良记录？\n\n' + preview + more + '\n\n每条删除前会自动备份 (.bak)。')) return;
-  let ok = 0, bad = 0, firstErr = '';
-  toast('开始批量删除 ' + items.length + ' 条…');
-  for (const it of items){
-    try{
-      const r = await (await fetch(dhAPI('delete'), {
-        method:'POST', headers:{'Content-Type':'application/json'},
-        body: JSON.stringify(it)
-      })).json();
-      if (r.ok) ok++; else { bad++; if (!firstErr) firstErr = r.error || '未知'; }
-    }catch(e){ bad++; if (!firstErr) firstErr = e.message || String(e); }
-  }
+  // 强一致删除：按行稳定键 rowKey（非易失位置索引）+ 回传全表版本号；
+  // 服务端在同一写事务内由 rowKey 解析当前行号并做乐观锁校验，根消「陈旧索引」误删。
+  // 回退条目（服动端备份）由系统自动完成，不在此展示给用户。
+  const rowKeys = Array.from(dhSelected).filter(k => !/^\d{1,6}$/.test(k));
+  if (rowKeys.length === 0){ toast('未选中有效记录（请重新查询）'); return; }
+  if (!confirm('确定删除选中的 ' + rowKeys.length + ' 条不良记录？\n\n删除前系统会自动备份，可由系统恢复。')) return;
+  toast('开始删除 ' + rowKeys.length + ' 条…');
+  try{
+    const r = await (await fetch(dhAPI('batch-delete'), {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({ rowKeys, version: dhVersion })
+    })).json();
+    if (r.ok) toast('删除完成：成功 ' + (r.deleted != null ? r.deleted : rowKeys.length) + ' 条');
+    else toast('未执行删除：' + (r.error || '未知') + '（已自动刷新，请重新选择）');
+  }catch(e){ toast('删除失败：' + e.message); }
   dhSelected.clear();
-  toast('批量删除完成：成功 ' + ok + (bad ? ' / 失败 ' + bad + (firstErr ? '（' + firstErr + '）' : '') : ''));
   if (dhLastQuery) dhDoQuery();
 }
 
@@ -3258,8 +4025,9 @@ function dhViewImage(row, i){
     ov.appendChild(err);
   };
   img.src = src;
-  ov.onclick = () => ov.remove();
   document.body.appendChild(ov);
+  _ovRegister('ov-dh-img', ov, { onClose: function(){ ov.remove(); } });
+  ov.onclick = () => _ovRequestClose('ov-dh-img');
 }
 
 function dhExportCurrent(){
@@ -3609,6 +4377,10 @@ function dhOpenAnno(idx){
   dhAnnoHiSwatch(ov);
   const cv = ov.querySelector('#dhAnnoCanvas');
   ov.style.display = 'flex';
+  // 接入弹层栈：首次展示压入 history 条目，物理返回/手势先关标注层而非跳页；复用同一持久弹层不重复压栈
+  if (!( _ovIsOpen() && _ovTop() && _ovTop().id === 'ov-dh-anno' )){
+    _ovRegister('ov-dh-anno', ov, { onClose: dhAnnoHide });
+  }
   dhAnnoState.img.onload = () => {
     dhAnnoState.natW = dhAnnoState.img.naturalWidth;
     dhAnnoState.natH = dhAnnoState.img.naturalHeight;
@@ -3629,7 +4401,9 @@ function dhOpenAnno(idx){
   dhAnnoState.img.onerror = () => toast('图片加载失败');
   dhAnnoState.img.src = it.bakedUrl || it.url;
 }
-function dhCloseAnno(){ const ov = document.getElementById('dhAnnoModal'); if (ov) ov.style.display = 'none'; dhAnnoState = null; }
+function dhAnnoHide(){ const ov = document.getElementById('dhAnnoModal'); if (ov) ov.style.display = 'none'; dhAnnoState = null; }
+// 用户侧关闭：统一走弹层栈关闭路径（拆栈+拆 DOM+history.back）
+function dhCloseAnno(){ _ovRequestClose('ov-dh-anno'); }
 function dhAnnoPt(e){
   const cv = document.getElementById('dhAnnoCanvas');
   const r = cv.getBoundingClientRect();
@@ -4929,11 +5703,13 @@ function invOcrChooseSource(){
         <button type="button" id="itSrcCancel" style="display:block;width:100%;padding:10px;border:none;border-radius:8px;background:transparent;color:#94a3b8;font-size:13px;cursor:pointer;">取消</button>
       </div>`;
     document.body.appendChild(mask);
-    const done = (v) => { mask.remove(); resolve(v); };
-    mask.querySelector('#itSrcCam').onclick = () => done('camera');
-    mask.querySelector('#itSrcAlbum').onclick = () => done('album');
-    mask.querySelector('#itSrcCancel').onclick = () => done(null);
-    mask.onclick = (e) => { if (e.target === mask) done(null); };
+    let settled = false;
+    const settle = (v) => { if (settled) return; settled = true; resolve(v); };
+    mask.querySelector('#itSrcCam').onclick = () => { settle('camera'); _ovRequestClose('ov-invocr-src'); };
+    mask.querySelector('#itSrcAlbum').onclick = () => { settle('album'); _ovRequestClose('ov-invocr-src'); };
+    mask.querySelector('#itSrcCancel').onclick = () => { settle(null); _ovRequestClose('ov-invocr-src'); };
+    mask.onclick = (e) => { if (e.target === mask) { settle(null); _ovRequestClose('ov-invocr-src'); } };
+    _ovRegister('ov-invocr-src', mask, { onClose: function(){ mask.remove(); settle(null); } });
   });
 }
 
@@ -5042,6 +5818,11 @@ async function invOcrBuildOverlay(imgUrl){
     </div>`;
   document.body.appendChild(ov);
   itOcr.overlay = ov;
+  // 接入弹层栈（方案 A）：首次打开压入 history 条目，物理返回/手势先关本层而非跳页；
+  // 透视重矫(invOcrApplyRewarp)重建 ov 但属同层复用，已登记则不再重复压栈。
+  if (!( _ovIsOpen() && _ovTop() && _ovTop().id === 'ov-invocr' )){
+    _ovRegister('ov-invocr', ov, { onClose: invOcrTeardown });
+  }
   itOcr.canvas = ov.querySelector('#itOcrCanvas');
   itOcr.ctx = itOcr.canvas.getContext('2d');
 
@@ -5344,10 +6125,12 @@ function invOcrConfirmDialog(msg){
         </div>
       </div>`;
     document.body.appendChild(mask);
-    const close = (v) => { mask.remove(); resolve(v); };
-    mask.querySelector('#itCnOk').onclick = () => close(true);
-    mask.querySelector('#itCnNo').onclick = () => close(false);
-    mask.onclick = (e) => { if (e.target === mask) close(false); };
+    let settled = false;
+    const settle = (v) => { if (settled) return; settled = true; resolve(v); };
+    mask.querySelector('#itCnOk').onclick = () => { settle(true); _ovRequestClose('ov-invocr-confirm'); };
+    mask.querySelector('#itCnNo').onclick = () => { settle(false); _ovRequestClose('ov-invocr-confirm'); };
+    mask.onclick = (e) => { if (e.target === mask) { settle(false); _ovRequestClose('ov-invocr-confirm'); } };
+    _ovRegister('ov-invocr-confirm', mask, { onClose: function(){ mask.remove(); settle(false); } });
   });
 }
 
@@ -5372,7 +6155,8 @@ function invOcrCallbackWrap(cb, items){
   if (typeof cb === 'function') cb(items);
 }
 
-function invOcrClose(){
+// 弹层栈拆栈+拆 DOM 的统一收尾（onClose 用）：只做清理与移除，不直接操作 history（交给 _ovRequestClose）
+function invOcrTeardown(){
   itOcr.capturingCorners = false; itOcr.corners = []; itOcr._lastCornerT = 0;
   invOcrDetachCornerListeners();
   invOcrEndCornerCaptureLayer();
@@ -5381,6 +6165,8 @@ function invOcrClose(){
   itOcr.img = null; itOcr.rect = null;
   itOcr.pendingRois = []; itOcr.results = []; itOcr.existing = []; itOcr.sessionId = null;
 }
+// 用户侧关闭入口（关闭钮/取消/完成/导航）：统一走弹层栈关闭路径（拆栈+拆 DOM+history.back）
+function invOcrClose(){ _ovRequestClose('ov-invocr'); }
 
 function escAttr(s){ return String(s).replace(/&/g,'&amp;').replace(/"/g,'&quot;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }
 const _INV_VOID = {input:1,br:1,img:1,hr:1,meta:1,link:1,source:1,area:1,base:1,col:1,embed:1,param:1,track:1,wbr:1};
