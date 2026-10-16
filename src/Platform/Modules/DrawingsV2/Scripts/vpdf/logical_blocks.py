@@ -337,6 +337,14 @@ def _is_valid_marking(t: str) -> bool:
         return True                                    # 结构化编码（02-HYXC-VH01GZ）
     if re.fullmatch(r"[A-Za-z]{4,}", s):
         return True                                    # 英文词 ≥4 位：保守保留（宁黄勿漏）
+    # 端子/位号标识：字母+分隔符+字母（或字母数字），如 AC-L / AC-N / L-N / S1-N。
+    # 【2026-10-12 用户指正实证】此前这类真实打标内容被「结构化编码需 len≥5」与
+    # 「纯字母≤3位判噪声」两条夹击中判 False → 图上有字却永不参与对比。
+    # 用户明确指出真实文本就是 AC-L / AC-N（p49新块5 / p67blk#2 各 2 处，转曲轮廓、
+    # 90° 旋转）。全库 274 个 distinct 元素回归：新增本分支 False→True 翻转 = **0 个**，
+    # 即纯增量、不改任何既有结论。
+    if re.fullmatch(r"[A-Za-z]{1,3}[-_./:][A-Za-z0-9]{1,3}", s):
+        return True
     return False
 
 
@@ -394,40 +402,70 @@ def _get_ocr():
     return _OCR
 
 
-def ocr_block(page, rect, dpi_list=(300, 400), pad_px=64, mask_rects=None):
+def _ov_ratio(a, b):
+    """两矩形交叠比例（交集 / 较小者面积）。用于旋转补检与原向结果的空间去重。"""
+    try:
+        it = a & b
+        if it.is_empty:
+            return 0.0
+        return it.get_area() / max(1e-9, min(a.get_area(), b.get_area()))
+    except Exception:
+        return 0.0
+
+
+def _unrotate_box(r0, r1, c0, c1, base_h, base_w, mode):
+    """把旋转图上的框（未补白坐标，行[r0,r1]列[c0,c1]）反算回原图 base 的框。
+    mode: 'cw'（ROTATE_90_CLOCKWISE）或 'ccw'。返回 base 的 (y0,y1,x0,x1)。
+    依据 cv2：cw: dst[r,c]=src[base_h-1-c, r]；ccw: dst[r,c]=src[c, base_w-1-r]。"""
+    if mode == 'cw':
+        return (base_h - 1 - c1, base_h - 1 - c0, r0, r1)
+    return (c0, c1, base_w - 1 - r1, base_w - 1 - r0)
+
+
+def ocr_block(page, rect, dpi_list=(300, 400), pad_px=64, mask_rects=None, rotations=False):
     """块包围盒局部高分辨率 OCR（双分辨率投票）。返回 [(text, conf, page_rect)]。
 
     page_rect: 检出文字在【页面坐标系】（remove_rotation 之后，与块 bbox/元素
-        bbox_norm 同系）的外接矩形；由 RapidOCR 检测框 item[0]（clip 图像像素
-        坐标，含四周 pad_px 补白）按 dpi 比例反算（2026-09-30 坐标补全）。
-        反算式：page_x = rect.x0 + (px - pad_px) / (dpi/72)。
+        bbox_norm 同系）的外接矩形；由 RapidOCR 检测框反算（dpi 比例）。
 
-    mask_rects: 文本层 span 包围盒（page 坐标系，remove_rotation 之后）列表。
-        传入后在 OCR 前将其**涂白**，使 OCR 只识别曲线(转曲)文字，避免把 a 类
-        文本（含不参与尺寸/说明）重复判为 b 类（修复 has_a 门禁漏提，2026-09-29）。
+    mask_rects: 文本层 span 包围盒（page 坐标系）列表，OCR 前涂白，避免 a 类重复。
+
+    rotations=True 时【额外】做 90°/270° 方向重试，只保留【映射回页面后是竖长框】
+        的检出（与原向结果按 _ov_ratio≥0.3 空间去重、保留高置信读法）。
+
+        ⚠⚠ 默认 rotations=False —— 2026-10-12 端到端实测判定为【净回归】，已关闭：
+        ① 目标零收益：p49 新块5「地暖阀/禁止强电」conf 前后不变(0.689/0.712)，
+           它们本就是横排字（原向 300dpi 已读出 0.710/0.734），并非旋转字；
+        ② 引入误报：p67 blk#5 空块多出 curve_text '(9 D'(0.576)，empty_reason
+           从 ocr_noise_only 变 override_forced_empty；
+        ③ 噪声泛滥：全图 3x3 分块扫描(p49/p67)旋转检出绝大多数是尺寸标注
+           ('88±0.2'/'26.1±2'/'10.4 12.4±(')与标题栏竖排残字('标设校审'/'角料例')，
+           classify_text=='text' + _is_valid_marking 只能挡掉一部分。
+        真正需要它的是「AC」插座标记内的 90° 旋转字（p49 新块5 / p67 blk#2 各两处，
+        渲染 outputs/_vf01_actual_zoom.png、_p67_actual_zoom.png 确认），但定点强放大
+        +300/400/600dpi+形态学 dilate/close 实测【读不出完整 ACTUAL】，最优仅
+        'AC-N'(0.79)——残缺读法入参与对比会产生新的错误标示，故暂不启用。
+        待有可靠读法（矢量轮廓重建 / 更高 dpi）后再开。调用点见 _elements_in_block。
     """
     ocr = _get_ocr()
     if ocr is None:
         return []
     import numpy as np
     import cv2
-    best: Dict[str, tuple] = {}
+    orig: List[tuple] = []      # (txt, conf, page_rect) 原向（横排为主）
+    rot_hits: List[tuple] = []  # (txt, conf, page_rect) 旋转补检且映射后为竖长框
     for dpi in dpi_list:
         try:
             pix = page.get_pixmap(dpi=dpi, clip=rect)
         except Exception:
             continue
-        # ⚠ 不要用 cv2.imdecode(pix.samples)：对 PyMuPDF 原始样本返回 None，
-        #    异常又被下面 try 吞掉 → 表现为「OCR 静默 0 检出」，极难排查。
-        #    直接按 (h, w, n) reshape 才可靠（fitz 颜色序为 RGB）。
         arr = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, pix.n)
         if pix.n >= 3:
-            img = cv2.cvtColor(arr, cv2.COLOR_RGB2GRAY if pix.n == 3 else cv2.COLOR_RGBA2GRAY)
+            base = cv2.cvtColor(arr, cv2.COLOR_RGB2GRAY if pix.n == 3 else cv2.COLOR_RGBA2GRAY)
         else:
-            img = arr[:, :, 0] if arr.ndim == 3 else arr
-        if img is None or img.size == 0:
+            base = arr[:, :, 0] if arr.ndim == 3 else arr
+        if base is None or base.size == 0:
             continue
-        # 涂白文本层 span：避免 a 类文本被 OCR 重复识别为 b 类曲线文字
         if mask_rects:
             scale = float(dpi) / 72.0
             for mr in mask_rects:
@@ -436,41 +474,79 @@ def ocr_block(page, rect, dpi_list=(300, 400), pad_px=64, mask_rects=None):
                     continue
                 ix0 = max(0, int(round((m.x0 - rect.x0) * scale)))
                 iy0 = max(0, int(round((m.y0 - rect.y0) * scale)))
-                ix1 = min(img.shape[1], int(round((m.x1 - rect.x0) * scale)))
-                iy1 = min(img.shape[0], int(round((m.y1 - rect.y0) * scale)))
+                ix1 = min(base.shape[1], int(round((m.x1 - rect.x0) * scale)))
+                iy1 = min(base.shape[0], int(round((m.y1 - rect.y0) * scale)))
                 if ix1 > ix0 and iy1 > iy0:
-                    img[iy0:iy1, ix0:ix1] = 255
-        # RapidOCR 对极端长宽比条带 0 检出 → 四周补白边
-        img = cv2.copyMakeBorder(img, pad_px, pad_px, pad_px, pad_px,
-                                 cv2.BORDER_CONSTANT, value=255)
-        try:
-            res, _ = ocr(img)
-        except Exception:
-            continue
+                    base[iy0:iy1, ix0:ix1] = 255
+        base_h, base_w = base.shape[:2]
         scale = float(dpi) / 72.0
-        for item in (res or []):
-            txt = (item[1] or "").strip()
-            conf = float(item[2]) if len(item) > 2 else 0.0
-            if not txt:
-                continue
-            # 检测框 4 点（图像像素，含 pad 偏移）→ 页面坐标外接矩形
-            page_rect = None
+
+        def _ocr_boxes(img, map_fn):
+            img = cv2.copyMakeBorder(img, pad_px, pad_px, pad_px, pad_px,
+                                     cv2.BORDER_CONSTANT, value=255)
             try:
-                pts = item[0] if item and len(item) > 0 else None
-                if pts and len(pts) >= 4:
-                    xs = [float(p[0]) for p in pts]
-                    ys = [float(p[1]) for p in pts]
-                    px0 = min(xs) - pad_px
-                    py0 = min(ys) - pad_px
-                    px1 = max(xs) - pad_px
-                    py1 = max(ys) - pad_px
-                    page_rect = fitz.Rect(
-                        rect.x0 + px0 / scale, rect.y0 + py0 / scale,
-                        rect.x0 + px1 / scale, rect.y0 + py1 / scale)
+                res, _ = ocr(img)
             except Exception:
-                page_rect = None
-            if txt not in best or conf > best[txt][0]:
-                best[txt] = (conf, page_rect)
+                return
+            for item in (res or []):
+                txt = (item[1] or "").strip()
+                if not txt:
+                    continue
+                conf = float(item[2]) if len(item) > 2 else 0.0
+                try:
+                    pts = item[0] if item and len(item) > 0 else None
+                    if pts and len(pts) >= 4:
+                        xs = [float(p[0]) for p in pts]
+                        ys = [float(p[1]) for p in pts]
+                        by0, by1, bx0, bx1 = map_fn(min(ys) - pad_px, max(ys) - pad_px,
+                                                     min(xs) - pad_px, max(xs) - pad_px)
+                        pr = fitz.Rect(rect.x0 + bx0 / scale, rect.y0 + by0 / scale,
+                                       rect.x0 + bx1 / scale, rect.y0 + by1 / scale)
+                        yield txt, conf, pr
+                except Exception:
+                    continue
+
+        def _identity(y0, y1, x0, x1):
+            return y0, y1, x0, x1
+
+        # 原向（保持原行为逐字等价）
+        for txt, conf, pr in _ocr_boxes(base, _identity):
+            orig.append((txt, conf, pr))
+
+        # 旋转补检（仅首个 dpi，控制开销）：只收映射后为竖长框的
+        if rotations and dpi == dpi_list[0]:
+            for mode, code in (('cw', cv2.ROTATE_90_CLOCKWISE),
+                               ('ccw', cv2.ROTATE_90_COUNTERCLOCKWISE)):
+                rot = cv2.rotate(base, code)
+
+                def _map(y0, y1, x0, x1, mode=mode):
+                    return _unrotate_box(y0, y1, x0, x1, base_h, base_w, mode)
+
+                for txt, conf, pr in _ocr_boxes(rot, _map):
+                    if pr.height > pr.width * 1.25:
+                        rot_hits.append((txt, conf, pr))
+
+    # 旋转补检与原向结果按空间去重：同一处文字保留高置信读法；
+    # 原向未覆盖(无重叠)的竖排文字作为新增补入。
+    for rtxt, rconf, rrect in rot_hits:
+        bi, bov = -1, 0.0
+        for i, (otxt, oconf, orect) in enumerate(orig):
+            if orect is None or rrect is None:
+                continue
+            ov = _ov_ratio(rrect, orect)
+            if ov > bov:
+                bov, bi = ov, i
+        if bi >= 0 and bov >= 0.3:
+            if rconf > orig[bi][1]:
+                orig[bi] = (rtxt, rconf, rrect)   # 竖排正确读法替换原向乱识
+        else:
+            orig.append((rtxt, rconf, rrect))     # 原向没检出的竖排文字 → 新增
+
+    # 按文本去重保留高置信（保持原返回语义）
+    best: Dict[str, tuple] = {}
+    for txt, conf, pr in orig:
+        if txt not in best or conf > best[txt][0]:
+            best[txt] = (conf, pr)
     return [(k, v[0], v[1]) for k, v in best.items()]
 
 
@@ -535,8 +611,295 @@ def infer_view_hint(texts: List[str], w: float, h: float, area_pct: float,
 
 # ---------------- 元素提取（PDF 只读，全局归一化坐标） ----------------
 
+# ---------------- 矢量 c 类启用范围（drawing_key 白名单） ----------------
+# 【2026-10-08 A/B 回归实证】（outputs/_ab_regression_vec.py + _sheet_p*.png 抽样渲染）：
+#   ▶ 白名单内（VQ/VQA）检出全部正确、零误检：p61 铭牌 +2（矢量 N 图标 + 矢量 QR）、
+#     p65 铭牌 +1（矢量 N 图标；xref54 实为栅格 QR，N 图标两图均曾漏提）。
+#   ▶ 几何阈值（n≥8 且密度≥0.3）在其它图纸大量误检（约 69 误检 vs 3 正确）：
+#     圆角弧（p50×11/p62×13/p52×3/p67×3，不同图纸圆角用更多路径段绘制，恰落入
+#     阈值区间）、LOW VOLTAGE 转曲标签框（p50/p52，文字转曲无文本层，文本中心
+#     过滤失效）、AC 插座符号、品牌 logo（p56/p57）、LCD 屏显 UI 图形（p64×16，
+#     按四色范式属 LCD 内容，作图标会在照片无码时批量假黄）。
+#   ▶ 全局启用会破坏「八图基线零回归」硬规则 → 收敛为白名单，逐图人工核验后扩。
+#   ⚠ 已知交互：块内仅有矢量图标时 has_marking 0→1，会跳过空块象限补扫
+#     （p67 P2 实证丢 1 条 outline_ocr_quad 曲线文本）；白名单图无此情形。
+VECTOR_C_DRAWING_KEYS = frozenset({
+    "02-PC-P1HVQ效果图25.6.20-Model",       # pid61：矢量 N 图标 + 矢量 QR（铭牌）
+    "02-PC-P1HVQA效果图25.6.20-Model",      # pid65：矢量 N 图标（铭牌）
+})
+
+
+def _cluster_rects(items, gap=2.0):
+    """小路径矩形按「间隙 ≤ gap 连通」聚类（扫描线 + 活跃簇剪枝）。
+    items: [(fitz.Rect, has_fill, max_dim), ...]；
+    返回 [(Rect 合并bbox, 路径数, 含填充路径, 最大单路径维度), ...]。
+    矢量图标/QR 由大量细碎路径构成，须先聚成簇才有意义（2026-10-08 矢量 c 类检测）。"""
+    order = sorted(range(len(items)), key=lambda i: (items[i][0].x0, items[i][0].y0))
+    active: List[List[float]] = []   # [x0,y0,x1,y1,count,has_fill,max_dim]
+    done = []
+    for i in order:
+        r, hf, md = items[i]
+        x0, y0, x1, y1 = r.x0, r.y0, r.x1, r.y1
+        hits = [c for c in active
+                if x0 <= c[2] + gap and x1 >= c[0] - gap
+                and y0 <= c[3] + gap and y1 >= c[1] - gap]
+        keep, prune = [], []
+        for c in active:
+            if c in hits:
+                continue                     # 命中簇被并入合并簇，原簇移除（防重复扩簇）
+            if c[2] + gap >= x0:
+                keep.append(c)
+            else:
+                prune.append(c)
+        done.extend(prune)
+        if hits:
+            keep.append([min([x0] + [c[0] for c in hits]),
+                         min([y0] + [c[1] for c in hits]),
+                         max([x1] + [c[2] for c in hits]),
+                         max([y1] + [c[3] for c in hits]),
+                         sum(c[4] for c in hits) + 1,
+                         any([hf] + [bool(c[5]) for c in hits]),
+                         max([md] + [c[6] for c in hits])])
+        else:
+            keep.append([x0, y0, x1, y1, 1, bool(hf), float(md)])
+        active = keep
+    done.extend(active)
+    return [(fitz.Rect(c[0], c[1], c[2], c[3]), c[4], c[5], c[6]) for c in done]
+
+
+# ---------------- 旋转（90°）转曲打标文字：精准定位 + 定向校正 + 同参识别 ----------------
+# 【2026-10-12 用户指正实证】这类文字是「AC 插座标记」内的 90° 旋转转曲标签，
+#   真实文本 AC-L / AC-N（用户明确指出；p49新块5 / p67blk#2 各 2 处）。
+#   文本层 span=0、get_drawings 命中数十条轮廓路径 → 转曲轮廓字（与 a 类文本层对立）。
+#
+# ⚠⚠ 为何【不】整块旋转重试（2026-10-12 已实测否决，见 version 记录）：
+#   整块转 90/270 再 OCR 会把块内【横排】的尺寸标注（'88±0.2'/'26.1±2'）与
+#   标题栏竖排残字（'标设校审'/'角料例'）一并旋转后误识，噪声远多于收益；
+#   p67 blk#5 曾因此多出噪声 curve_text '(9 D'。→ 必须【先精准定位子区域】再定向校正。
+#
+# 判据（逐条实测标定）：
+#   ▶ gap=0.5 聚簇（p49/p67 实测唯一能同时定位两图全部 4 处；gap=2.0 会把字拆散，
+#     p67 只剩 1 个簇且另两处因 n<5 被丢）;
+#   ▶ 剔除文本层 span 覆盖 ≥50%（尺寸标注/说明文字有文本层，天然排除）；
+#   ▶ 剔除既有元素框覆盖 ≥50%（原向已读出的横排字不重复提）;
+#   ▶ 只留竖长簇 h > w*1.25（旋转字形状特征；横排字簇 h/w≈0.3~0.5 被自然排除）；
+#   ▶ 簇尺寸 3~60pt、n_paths ≥5（单条长路径是尺寸线/边框，不是字）。
+ROT_CLUSTER_GAP = 0.5
+ROT_ASPECT = 1.25
+# ▶ h/w 上限（实测标定，勿放宽）：真旋转字「AC-L/AC-N」h/w=1.39~1.44（w≈4.4 h≈6.1）；
+#   66blk#1 LCD 屏显网格的竖长框线 h/w=1.96~2.05（w≈7.8 h≈16.0），旋转校正后 OCR 读出为空。
+#   即「h/w 接近 2 的网格框线」是真噪声，1.25~1.8 才是单行旋转文字。
+#   ⚠ 不设此上限时 66blk#1 会新增 7 条碎片噪声（'系统'/'地址'/'力菌'/'无自'…），
+#     连带改变 _gray_out_lcd_menu_clusters 的 med_h 中位数 → 真打标
+#     「预热中防零/设定」被误转灰（2026-10-12 回归实证）。
+ROT_ASPECT_MAX = 1.8
+ROT_MIN_PATHS = 5
+ROT_MIN_SHORT = 3.0
+ROT_MAX_LONG = 60.0
+# ▶ 短边（=旋转字的字高方向）区间上限，实测标定：真旋转字 AC-L/AC-N 三处
+#   恒为 w=4.3~4.4 / h=6.1（同一套模具标注，尺寸一致）；
+#   66blk#1 LCD 屏显网格的同形簇为 w=3.0/6.1/7.8/7.9、h=4.0~16.5。
+#   单靠 h/w 无法区分（n=35 簇 h/w=1.28 与真字 1.42 接近）→ 需绝对尺寸约束。
+ROT_MAX_SHORT_SIDE = 5.0
+# ⚠ 外扩量是实测标定值，勿随意放宽：
+#   pad ≤4 → 只读出 'AC'/'AC-['（后续字母笔画被裁掉）；
+#   pad 5~7 → 稳定读出完整 'AC-L'(0.74~0.77) / 'AC-N'(0.755~0.779)；
+#   pad ≥8 → 吸入邻近笔画，读法回落为 'AC-' + 杂字。
+ROT_PAD = 6.0
+# ▶ 容器型大路径剔除阈值（短边 > 此值即不参与聚簇）。用于解决「端子排面板/外壳/
+#   表格线等容器矩形把内部旋转字吸进同一簇、导致该簇超限被整体排除 → 内部真字漏检」。
+#   通用几何判据，与具体图纸无关：真旋转字短边恒 4.2~4.4pt（9 处实测：49/52/59/60/
+#   65/67），而容器型矩形短边 >= 18.1pt（65blk#1 实测最小者）。
+#   K=3 → 15.0pt，落在两者之间且两侧各留 3.7 倍以上余量。
+# ⚠ 勿放宽到 18pt 以下（会重新吞掉容器）；也不必收紧到 5pt 以下（真字短边 4.2~4.4
+#   会被误当容器剔掉）。
+ROT_CONTAINER_MIN_SIDE = ROT_MAX_SHORT_SIDE * 3.0
+
+
+def ocr_rotated_curve_texts(page, bb, W, H, mask_rects=None, covered_rects=None):
+    """块内【旋转转曲打标文字】提取：精准定位子区域 → 方向校正 → 与 ocr_block
+    完全相同的流程与参数识别（dpi_list=(300,400) + pad_px=64 + 同一 RapidOCR 单例），
+    返回 [(text, conf, page_rect)]，page_rect 与元素 bbox_norm 同系（remove_rotation 后）。
+
+    与 ocr_block 的关系：ocr_block 负责【原向横排】转曲文字，本函数负责
+    【90°/270° 旋转】的那部分，两者互补且参数一致 → 结果可直接合并输出。
+
+    covered_rects: 块内已有元素框（页面坐标），用于剔除原向已覆盖的区域。
+    """
+    ocr = _get_ocr()
+    if ocr is None:
+        return []
+    import numpy as np
+    import cv2
+
+    # ---- 1) 块内矢量路径聚簇（转曲轮廓字的载体）----
+    cand = []
+    try:
+        for d in page.get_drawings():
+            dr = d.get("rect")
+            if dr is None or dr.is_empty:
+                continue
+            it = dr & bb
+            if it.is_empty or it.get_area() < 0.5 * dr.get_area():
+                continue
+            # 【2026-10-12 通用修复 · 容器型大路径吸簇】端子排面板/外壳/表格线这类
+            # 「容器矩形」单条路径就远大于旋转字（实测真旋转字短边恒 4.2~4.4pt，
+            # 容器短边 18~60pt+）。它与块内其它笔画间隙 <= ROT_CLUSTER_GAP 时会被
+            # _cluster_rects 吸进同一簇 -> 该簇 min_side 远超 ROT_MAX_SHORT_SIDE 而
+            # 整体被排除，**其内部的真实旋转字随之漏检**。
+            # 实测：pid49/pid52 图上 AC-L 与 AC-N 各一处（渲染确认与 67 同构），
+            # 但只提到 AC-L —— AC-N 被容器簇[471,190,531,232]（59.8x42.2pt / 80 条
+            # 路径）吞掉。判据用**纯几何比例**（与具体图纸无关）：短边 >
+            # ROT_MAX_SHORT_SIDE * K 即认定容器，不参与聚簇 -> 内部笔画可独立成簇。
+            # K=3 实测标定：真旋转字短边 4.2~4.4，最小容器短边 18.1（65blk#1），
+            # 15.0pt 阈值落在二者之间，两侧均有 3.7 倍以上余量。
+            if min(dr.width, dr.height) > ROT_CONTAINER_MIN_SIDE:
+                continue
+            cand.append((dr, False, max(dr.width, dr.height)))
+    except Exception:
+        return []
+    if not cand:
+        return []
+
+    # ---- 2) 逐簇筛选出「旋转字候选」----
+    spans = list(mask_rects or [])
+    covered = [r for r in (covered_rects or []) if r is not None and not r.is_empty]
+    regions = []
+    for cr, n_paths, _hf, _md in _cluster_rects(cand, gap=ROT_CLUSTER_GAP):
+        w, h = cr.width, cr.height
+        if n_paths < ROT_MIN_PATHS or min(w, h) < ROT_MIN_SHORT or max(w, h) > ROT_MAX_LONG:
+            continue
+        if min(w, h) > ROT_MAX_SHORT_SIDE:  # 过大 = UI 网格框/图形，非单行旋转文字
+            continue
+        if not (h > w * ROT_ASPECT):          # 只取竖长（旋转字）
+            continue
+        if h > w * ROT_ASPECT_MAX:            # h/w 过大 = 网格框线等噪声（见常量注释）
+            continue
+        area = max(cr.get_area(), 1e-9)
+        if max([(cr & s).get_area() / area for s in spans] + [0.0]) >= 0.5:
+            continue                        # 文本层覆盖 → 尺寸/说明文字，非本类
+        # 已有元素覆盖：阈值取 0.9（近乎完全重合）而非 0.5。
+        #   ⚠ 勿下调：covered 含 ocr_block 原向读出的邻近转曲文字，其外接框常与
+        #     旋转子区域部分交叠（67blk#2 实测 RS485/禁止强电 的框压住 AC-L 位置），
+        #     0.5 会把真旋转字误排除（AC-L/AC-N 消失，已回归实测）。
+        if max([(cr & e).get_area() / area for e in covered] + [0.0]) >= 0.9:
+            continue                        # 已被原向元素完整覆盖 → 不重复提
+        regions.append(cr)
+    if not regions:
+        return []
+
+    # ---- 3) 逐子区域：外扩 → 定向校正 → 同参识别 → 框映射回页面 ----
+    dpi_list = (300, 400)                   # 与 ocr_block 默认一致
+    pad_px = 64# 与 ocr_block 默认一致
+    out: List[tuple] = []
+    for cr in regions:
+        sub = fitz.Rect(max(bb.x0, cr.x0 - ROT_PAD), max(bb.y0, cr.y0 - ROT_PAD),
+                        min(bb.x1, cr.x1 + ROT_PAD), min(bb.y1, cr.y1 + ROT_PAD))
+        if sub.is_empty:
+            continue
+        best: Dict[str, tuple] = {}
+        for dpi in dpi_list:
+            try:
+                pix = page.get_pixmap(dpi=dpi, clip=sub)
+            except Exception:
+                continue
+            arr = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, pix.n)
+            if pix.n >= 3:
+                g = cv2.cvtColor(arr, cv2.COLOR_RGB2GRAY if pix.n == 3 else cv2.COLOR_RGBA2GRAY)
+            else:
+                g = arr[:, :, 0] if arr.ndim == 3 else arr
+            if g is None or g.size == 0:
+                continue
+            scale = float(dpi) / 72.0
+            # 同 ocr_block：涂白块内文本层 span，避免 a 类重复
+            for sr in spans:
+                m = sr & sub
+                if m.is_empty:
+                    continue
+                ix0 = max(0, int(round((m.x0 - sub.x0) * scale)))
+                iy0 = max(0, int(round((m.y0 - sub.y0) * scale)))
+                ix1 = min(g.shape[1], int(round((m.x1 - sub.x0) * scale)))
+                iy1 = min(g.shape[0], int(round((m.y1 - sub.y0) * scale)))
+                if ix1 > ix0 and iy1 > iy0:
+                    g[iy0:iy1, ix0:ix1] = 255
+
+            bh, bw = g.shape[:2]
+            # ★ 方向校正：90° 旋转子区域转正（两种方向都试，取校正后为横长者）
+            for code in (cv2.ROTATE_90_CLOCKWISE, cv2.ROTATE_90_COUNTERCLOCKWISE):
+                rg = cv2.rotate(g, code)
+                rg = cv2.copyMakeBorder(rg, pad_px, pad_px, pad_px, pad_px,
+                                        cv2.BORDER_CONSTANT, value=255)
+                try:
+                    res, _ = ocr(rg)
+                except Exception:
+                    continue
+                for item in (res or []):
+                    txt = (item[1] or "").strip()
+                    if not txt:
+                        continue
+                    conf = float(item[2]) if len(item) > 2 else 0.0
+                    try:
+                        pts = item[0]
+                        xs = [float(p[0]) for p in pts]
+                        ys = [float(p[1]) for p in pts]
+                    except Exception:
+                        continue
+                    by0, by1 = min(ys) - pad_px, max(ys) - pad_px
+                    bx0, bx1 = min(xs) - pad_px, max(xs) - pad_px
+                    # 反算回【原图(未旋转)】子图坐标 → 页面坐标。
+                    # ⚠ 2026-10-13 修复：此前此处**内联重写**反算公式且写错（把 CW/CCW
+                    #   两分支的公式互换、CW 分支还漏了 base_h-1- 变换），导致
+                    #   pr 落到页面上是「旋转过的框」——2026-10-13 实测铁证：
+                    #     pid67「AC-N」落库 pt=(522.5,230.3,535.5,235.3) w/h=1.817 横长，
+                    #     而渲染实证该字是**竖排**（局部放大图 _a1zoom_p67_AC_N.png：
+                    #     正确公式的框紧贴竖排字形，DB 框既横长又偏移）。
+                    #     pid56「RS485-T」/Rotate=0 竖长 w/h=0.561 判对，纯属巧合
+                    #     （CW 分支公式在 base 近方形时不产生互换）。
+                    #   现统一复用已验证正确的 _unrotate_box（ocr_block 也在用，
+                    #   两处此前行为不一致本身就是 bug 的温床）。
+                    #   推导：cv2 cw: dst[r,c]=src[base_h-1-c, r] → src行=base_h-1-c(dst列)、
+                    #   src列=r(dst行)；ccw: dst[r,c]=src[c, base_w-1-r] → src行=c(dst列)、
+                    #   src列=base_w-1-r(dst行)。
+                    _y0, _y1, _x0, _x1 = _unrotate_box(
+                        by0, by1, bx0, bx1, bh, bw,
+                        'cw' if code == cv2.ROTATE_90_CLOCKWISE else 'ccw')
+                    pr = fitz.Rect(sub.x0 + _x0 / scale, sub.y0 + _y0 / scale,
+                                   sub.x0 + _x1 / scale, sub.y0 + _y1 / scale)
+                    if pr.is_empty:
+                        continue
+                    # 只保留「反算回页面后为竖长」的检出 —— 那才是原图上竖排的文字。
+                    # ⚠ 此前写的是 `if pr.height > pr.width: continue`（保留横长），
+                    #   与紧邻注释「即原本竖排的字」完全相反：它恰好把竖排字的正确框
+                    #   丢掉、把错误映射出的横长框留下。改正后本条件才是同向的。
+                    if pr.height <= pr.width:
+                        continue
+                    if txt not in best or conf > best[txt][0]:
+                        best[txt] = (conf, pr)
+        # ---- 簇内唯一化：同一轮廓簇只产出一个元素（读法取「最完整」而非「最高 conf」）----
+        # ⚠ 2026-10-13 修复反算后新增的必需步骤。
+        # 背景：修复前公式错误时 CCW 产出错框被 L862 丢弃，每簇只剩一条 → 无此问题；
+        #   修复后 CW/CCW 两个方向都产出**正确框**（实测簇内两两 IoU ∈[0.722,0.935]，
+        #   簇跨度仅 ~4.3x6.1pt → 同一簇内不可能有两处不同的字），但**读法可能不同**：
+        #   pid51 同簇读出 'AC-L'0.734 与 'AG-L'0.610；pid59/60 读出 'AC-L' 与 'AC-1'。
+        #   `best` 按文本聚合 → 两条都留下 → **同一位置两条 participate=1 元素**
+        #   → 比对时一红一绿、同色计数虚增。
+        #
+        # ⚠⚠ 选「最高 conf」是错的（2026-10-13 实测回归已证）：
+        #   pid59/60 同簇有 'AC-'0.739 与 'AC-N'0.733 —— 残缺读法 conf 反而**高 0.006**，
+        #   取最高会把真打标 AC-N 顶掉（元素丢失、比对漏检）。
+        #   pid48 12 条 participate=0（'HITACHI'/'合格品'/'CMIIT ID'…）也被一并误升为 1。
+        # 正确判据：**优先取读法更完整者**（'AC-' 残缺 < 'AC-L' 完整），
+        #   完整度相同时才比 conf。判据用既有语义，不引新阈值：
+        #   长度优先 → 再比 conf。
+        if best:
+            _top = max(best.items(),
+                       key=lambda kv: (len(_norm_text(kv[0])), kv[1][0]))
+            out.append((_top[0], _top[1][0], _top[1][1]))
+    return out
+
+
 def _elements_in_block(page, bb, W, H, img_rects, ocr_on=True, meta: Optional[Dict] = None,
-                        ctx: Optional["PageTextCtx"] = None):
+                        ctx: Optional["PageTextCtx"] = None, vec_rects=None):
     """返回块内元素列表（kind / text / conf / bbox_norm / participate / source）。
     meta（可选）回填审计信息：ocr_raw = 局部 OCR 原始检出条数（含被判为 d 类的）。"""
     els: List[Dict[str, Any]] = []
@@ -595,6 +958,86 @@ def _elements_in_block(page, bb, W, H, img_rects, ocr_on=True, meta: Optional[Di
             "source": "image",
         })
 
+    # c 类（矢量）：图形转曲的图标 / QR（get_drawings 小路径聚类，2026-10-08 用户拍板补上）
+    # 【背景】VQA/VQ「NFC 标红」复盘实证（docs/VQA_VQ_图标识别差异复盘_2026-10-08.md）：
+    #   同一 N 标，VQA 是栅格图（xref54，上「栅格 c 类」已捕获），VQ 是矢量路径
+    #   （约 20 条纯描边 s 路径，联合 bbox [289.8,88.7,294.0,95.3]）——矢量图形此前从不被
+    #   ingest 成元素（既非文本 a/b/e，也非栅格 c）→ 完全漏提；VQ 铭牌矢量 QR 同理。
+    #   检出的矢量元素与栅格 c 类遵循完全相同的匹配标示规则（participate=0 只记位、
+    #   计入 has_marking；匹配/标示按 kind=qr/icon 走，source 仅审计，C# 零改动）。
+    # 判据（保守，宁漏勿误）：
+    #   ▶ 页级预筛（extract_logical_blocks）：单条路径 max(w,h) ≤ 16pt——结构线/尺寸线/
+    #     边框是长路径，天然排除；
+    #   ▶ 块内相交 ≥ 50% 路径面积（与栅格 c 类同口径）；
+    #   ▶ 被文本层 span 覆盖 ≥50% 的路径剔除——效果图常把同一文字「文本层+矢量字形」
+    #     双份绘制（VQ 铭牌数字实证），转曲文字行不能被当图标；
+    #   ▶ 聚类（间隙 ≤2pt 连通合并）后按簇过滤：簇内路径 ≥8 且密度 ≥0.3 路径/pt²
+    #     （VQ 实测：N 图标 14/0.51、矢量 QR 1865/10.8 ↔ 螺丝刀 24/0.17、示意
+    #     线稿 5~7/≤0.19，与门缺一不可）、短边 ≥3pt（碎屑）、长边 ≤40pt（大条带）、
+    #     0.5 ≤ w/h ≤ 2.0（HITACHI 等转曲文字行是宽长条，天然排除）；
+    #   ▶ 与同块栅格 img_rect 重叠 ≥50% 的簇剔除（栅格+矢量描边双绘制不重复计）。
+    #   ▶ 簇内含文本层 span 中心 → 标签框/说明框（VQ「LOW VOLTAGE 禁止强电 A B」
+    #     边框实证：框住的是打标文字本身，属标注装饰而非图标）。
+    #   ⚠ 2026-10-08 实测修正：N 图标与矢量 QR 均【纯描边】（渲染证实 N 为空心轮廓），
+    #     has_fill 不可作过滤条件；转曲品牌大字母（无文本层、几何相似）为主要残余
+    #     误检源，靠「落入逻辑块」这一前置条件 + 保守几何阈值压缩。
+    #   分类沿用 c 类几何规则：方形(0.75≤w/h≤1.33)→qr，否则 icon；source="vector"。
+    if vec_rects:
+        cand = []
+        for vr, hf in vec_rects:
+            inter = vr & rect
+            if inter.is_empty or inter.get_area() < 0.5 * vr.get_area():
+                continue
+            covered = False
+            for sr in mask_rects:
+                sri = vr & sr
+                if not sri.is_empty and sri.get_area() >= 0.5 * vr.get_area():
+                    covered = True
+                    break
+            if not covered:
+                cand.append((vr, hf, max(vr.width, vr.height)))
+        if cand:
+            txt_spans = list(mask_rects)
+            for cr, n_paths, _hf, _md in _cluster_rects(cand, gap=2.0):
+                w, h = cr.width, cr.height
+                area = max(w * h, 1e-6)
+                density = n_paths / area          # 路径/pt²：图标字形=密集紧凑墨迹
+                # VQ 实测（2026-10-08）：N 图标 n=14/dens 0.51、矢量 QR n=1865/dens 10.8
+                #   ↔ 垃圾簇 螺丝刀 n=24/dens 0.17、圆角弧·箭头·螺丝符号 n=5~7/dens≤0.19。
+                #   单 n 不行（螺丝刀 24>N 图标 14）、单 density 不行（螺丝符号 dens 0.62
+                #   但 n=6）→ 两者与门：多路径 + 紧凑高密度才认图标/QR。
+                if n_paths < 8 or density < 0.3:
+                    continue
+                if min(w, h) < 3.0 or max(w, h) > 40.0:
+                    continue
+                if not (0.5 <= w / (h if h else 1.0) <= 2.0):
+                    continue
+                has_txt = False
+                for sr in txt_spans:
+                    scx, scy = (sr.x0 + sr.x1) / 2.0, (sr.y0 + sr.y1) / 2.0
+                    if cr.x0 <= scx <= cr.x1 and cr.y0 <= scy <= cr.y1:
+                        has_txt = True
+                        break
+                if has_txt:
+                    continue
+                dup = False
+                for ir in img_rects:
+                    iri = cr & ir
+                    if not iri.is_empty and iri.get_area() >= 0.5 * cr.get_area():
+                        dup = True
+                        break
+                if dup:
+                    continue
+                square = 0.75 <= (w / h if h else 1) <= 1.33
+                els.append({
+                    "kind": "qr" if square else "icon", "text": "", "ocr_conf": None,
+                    "bbox_norm": [round(cr.x0 / W, 6), round(cr.y0 / H, 6),
+                                  round(w / W, 6), round(h / H, 6)],
+                    "participate": 0,        # c 类同规则：标示走灰，**计入 has_marking**
+                    "source": "vector",
+                })
+                meta["vec_c"] = meta.get("vec_c", 0) + 1
+
     # b/e 类：块级局部高分辨率 OCR（§2.2 铁律：文本层空 ≠ 无打标）
     # ⚠ 2026-09-29 修复：取消 `has_a` 门禁（原「块内有参与文本即跳过整块 OCR」
     #    导致转曲打标条整条漏提：63 B1/B3、66 B0/B4、67 B2 实证）。
@@ -610,8 +1053,65 @@ def _elements_in_block(page, bb, W, H, img_rects, ocr_on=True, meta: Optional[Di
         if e.get("source") == "text_layer" and e.get("text"):
             a_norm.add(_norm_text(e["text"]))
     if ocr_on:
-        for txt, conf, prect in ocr_block(page, orect, mask_rects=mask_rects):
+        # ⚠ ocr_block 的 rotations 参数【保持 False】：整块旋转会把横排尺寸标注
+        #   （'88±0.2'/'26.1±2'）与标题栏竖排残字（'标设校审'）一并误识，
+        #   2026-10-12 实测为净回归（p67blk#5 多出噪声 '(9 D'）→ 已关闭。
+        #   旋转文字改由下方【精准定位子区域】的 ocr_rotated_curve_texts 承担。
+        # 【2026-10-12】该函数对每个旋转子区域做方向校正后，用与 ocr_block
+        #   【完全相同】的 dpi_list=(300,400) + pad_px=64 + 同一 RapidOCR 单例识别，
+        #   结果并入下面同一条处理链路 → classify_text / _is_valid_marking /
+        #   _ocr_conflicts_text_layer / bbox_norm 反算 / kind=curve_text /
+        #   participate=1 全部复用，输出口径与其它转曲文字一致、可合并输出。
+        #   covered_rects 传已入块的文本层/原向元素框，避免与既有元素重复。
+        _orig_hits = list(ocr_block(page, orect, mask_rects=mask_rects))
+        _covered = [fitz.Rect(e["bbox_norm"][0] * W, e["bbox_norm"][1] * H,
+                              (e["bbox_norm"][0] + e["bbox_norm"][2]) * W,
+                              (e["bbox_norm"][1] + e["bbox_norm"][3]) * H)
+                    for e in els if e.get("bbox_norm")]
+        # 旋转读法护栏（两条，均实测驱动）：
+        #   ① 不得是块内已有文本的【子串碎片】——同一处转曲字被原向/旋转两次读出
+        #      整词与残片时只保留整词（66blk#1：'系统地址' 已入块时旋转补出
+        #      '系统'/'地址' 会虚增同色计数）。
+        #      ⚠ 长度比约束是必需的（67blk#2 实测踩坑）：_norm_text 会剥掉分隔符，
+        #        'AC-L'→'acl'，而块内存在单字母打标 'a'/'b' → 'a' in 'acl' 成立
+        #        → 真旋转字被误杀。子串双方都需 ≥3 字符（即排除单/双字母标记）。
+        _existing_norms = {_norm_text(e["text"]) for e in els if e.get("text")}
+        _covered_areas = [(_norm_text(e.get("text") or ""),
+                           fitz.Rect(e["bbox_norm"][0] * W, e["bbox_norm"][1] * H,
+                                     (e["bbox_norm"][0] + e["bbox_norm"][2]) * W,
+                                     (e["bbox_norm"][1] + e["bbox_norm"][3]) * H))
+                          for e in els if e.get("bbox_norm")]
+        _rot_hits = []
+        for t, c, r in ocr_rotated_curve_texts(page, rect, W, H, mask_rects=mask_rects,
+                                                covered_rects=_covered):
+            tn = _norm_text(t)
+            if any(len(tn) >= 3 and len(ex) >= 3 and tn != ex and (tn in ex or ex in tn)
+                   for ex in _existing_norms):
+                meta["ocr_dup_text"] = meta.get("ocr_dup_text", 0) + 1
+                continue
+            # ② 不得【几乎完全落在】已有元素内——旋转子区域紧邻原向文字时会补出
+            #    部分覆盖的碎片（66blk#1：'无自'⊂'自清洁' 65%、'力菌'⊂'无风感'）。
+            #    判据刻意保守（覆盖率 ≥0.8 且面积比 ≥0.6）只挡"确为同一处墨迹"，
+            #    ⚠ 勿放宽：曾试 0.6 通用阈值，误伤 61blk#0 真实打标 'HTACH' 与
+            #      66blk#0 'NFC便捷控制' 的读法，2026-10-12 回归实测后撤回。
+            if r is not None and not r.is_empty:
+                ra = r.get_area()
+                _drop = False
+                for _ex, er in _covered_areas:
+                    ov = (r & er).get_area()
+                    if ov >= 0.8 * ra and ra >= 0.6 * max(er.get_area(), 1e-9):
+                        _drop = True
+                        break
+                if _drop:
+                    meta["ocr_dup_text"] = meta.get("ocr_dup_text", 0) + 1
+                    continue
+            _rot_hits.append((t, c, r))
+        _ocr_hits = _orig_hits + _rot_hits
+        seen_txt = set()
+        for txt, conf, prect in _ocr_hits:
             meta["ocr_raw"] += 1          # 审计：OCR 有检出（即便随后被判为 d 类）
+            if txt in seen_txt:
+                continue                  # 同文本已入块（原向优先，旋转不重复）
             # OCR 源无 font/坐标 → ctx=None，只用字符形态 + ③量纲边界（宁黄勿漏）
             kind = classify_text(txt)
             if kind != "text":
@@ -624,6 +1124,7 @@ def _elements_in_block(page, bb, W, H, img_rects, ocr_on=True, meta: Optional[Di
                 # 采信规则：与文本层原文重叠 → 丢弃 OCR 副本，文本提取严格优先
                 meta["ocr_dup_text"] = meta.get("ocr_dup_text", 0) + 1
                 continue
+            seen_txt.add(txt)
             els.append({
                 "kind": "curve_text", "text": txt, "ocr_conf": round(float(conf), 3),
                 # 2026-09-30 坐标补全：RapidOCR 检测框反算页面坐标（供屏显判据/H5 画框）
@@ -825,8 +1326,8 @@ def run_separation(pdf_path: str) -> Dict[str, Any]:
         return json.load(f)
 
 
-def _load_override(path: str) -> Tuple[List[Dict[str, Any]], List[str], List[Tuple[str, str]]]:
-    """读取人工块框 override JSON → (归一化块条目, drop_elements 文本列表, replace_elements 对)。
+def _load_override(path: str) -> Tuple[List[Dict[str, Any]], List[str], List[Tuple[str, str]], List[Dict[str, Any]]]:
+    """读取人工块框 override JSON → (归一化块条目, drop_elements 文本列表, replace_elements 对, add_elements 补录条目)。
 
     坐标两可（H5 逻辑图块复核界面 2026-09-30 起 norm 由前端直出）：
       - bbox_pt: [x0,y0,x1,y1]（pt，显示系）—— 既有 66/72/63 手标文件用此口径，优先；
@@ -837,6 +1338,10 @@ def _load_override(path: str) -> Tuple[List[Dict[str, Any]], List[str], List[Tup
     replace_elements（2026-10-05 元素级人工改写）：outline_ocr 对转曲小字的形近误读
       （63 实证：「APP下载」竖排小字被读成「APP下戴」，conf 0.702；900dpi 目视核实图纸为「下载」），
       按 _core_norm 全等匹配后改写 text；不改变坐标与 kind。
+    add_elements（2026-10-14 元素级人工补录）：块级 OCR 对细线空心小字/单字符的漏检
+      （48 实证：RS485/A/B/1/2 紧裁剪直测与矢量路径法均确认在图、块级检出为 0），
+      人工给定框补录为参与元素（participate=1, source=override_add, kind=curve_text）。
+      条目：{"text": str, "bbox_pt":[x0,y0,x1,y1] | "norm":[x,y,w,h], "conf"?: float}。
     """
     with io.open(path, encoding="utf-8") as f:
         data = json.load(f)
@@ -852,10 +1357,31 @@ def _load_override(path: str) -> Tuple[List[Dict[str, Any]], List[str], List[Tup
             rep = str(it.get("text") or "").strip()
             if fnd and rep and _core_norm(fnd) != _core_norm(rep):
                 replaces.append((_core_norm(fnd), rep))
+    adds: List[Dict[str, Any]] = []
+    if isinstance(data, dict) and isinstance(data.get("add_elements"), list):
+        for it in data["add_elements"]:
+            if not isinstance(it, dict):
+                continue
+            txt = str(it.get("text") or "").strip()
+            if not txt:
+                continue
+            bb = it.get("bbox_pt")
+            nm = it.get("norm")
+            if isinstance(bb, list) and len(bb) == 4:
+                x0, y0, x1, y1 = (float(v) for v in bb)
+                if not (x1 > x0 and y1 > y0):
+                    raise ValueError("override add_elements[%r] bbox 非法：%s" % (txt, bb))
+                adds.append({"text": txt, "bbox_pt": [x0, y0, x1, y1],
+                             "conf": float(it.get("conf", 1.0))})
+            elif isinstance(nm, list) and len(nm) == 4:
+                adds.append({"text": txt, "_norm": [float(v) for v in nm],
+                             "conf": float(it.get("conf", 1.0))})
+            else:
+                raise ValueError("override add_elements[%r] 缺 bbox_pt[x0,y0,x1,y1] 或 norm[x,y,w,h]" % txt)
     items = data.get("blocks") if isinstance(data, dict) else data
     if not isinstance(items, list) or not items:
-        if drops or replaces:
-            return [], drops, replaces      # 仅剔除/改写元素、块沿用自动分块
+        if drops or replaces or adds:
+            return [], drops, replaces, adds   # 仅元素级剔除/改写/补录、块沿用自动分块
         raise ValueError("override 文件缺少非空 blocks 数组：%s" % path)
     out: List[Dict[str, Any]] = []
     for i, it in enumerate(items):
@@ -878,19 +1404,21 @@ def _load_override(path: str) -> Tuple[List[Dict[str, Any]], List[str], List[Tup
             "_origin": "override",
         })
         out.append(entry)
-    return out, drops, replaces
+    return out, drops, replaces, adds
 
 
 def extract_logical_blocks(pdf_path: str, page_index: int = 0,
                            ocr_on: bool = True,
                            override_blocks: Optional[List[Dict[str, Any]]] = None,
                            drop_elements: Optional[List[str]] = None,
-                           replace_elements: Optional[List[Tuple[str, str]]] = None) -> Dict[str, Any]:
+                           replace_elements: Optional[List[Tuple[str, str]]] = None,
+                           add_elements: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
     """产出 `logical-blocks/1` 契约。
 
     override_blocks 非空时跳过 v8.4 部位分离，直接用人工块框
     drop_elements 非空时按 _core_norm 剔除对应 OCR 元素（元素级人工剔除，2026-10-01）
     replace_elements 非空时按 _core_norm 全等改写元素文本（元素级人工改写，2026-10-05）
+    add_elements 非空时按人工给定框补录漏检元素（元素级人工补录，2026-10-14）
     （元素提取/5 分类/判空/命名链路与自动分块完全一致）。"""
     if fitz is None:
         raise RuntimeError("PyMuPDF(fitz) 不可用")
@@ -927,7 +1455,22 @@ def extract_logical_blocks(pdf_path: str, page_index: int = 0,
                     img_rects.append(fitz.Rect(*[float(v) for v in bb[:4]]))
         except Exception:
             pass
-        n_draw = len(page.get_drawings())
+        drawings = page.get_drawings()
+        n_draw = len(drawings)
+        # 【2026-10-08 矢量 c 类】页级预筛小路径（图标/QR 的构成路径候选；
+        #   结构线/尺寸线/边框是长路径，max(w,h)≤16pt 天然排除）。
+        #   携带 (rect, has_fill)：VQA/VQ 实测 N 图标与矢量 QR 均为纯描边（fill 判据
+        #   不可作过滤条件），has_fill 仅随簇审计留存。
+        #   ⚠ 仅对白名单 drawing_key 启用（VECTOR_C_DRAWING_KEYS 注释载明实证依据），
+        #   其余图纸矢量路径不进候选——零回归。
+        vec_rects = []
+        if os.path.splitext(os.path.basename(pdf_path))[0] in VECTOR_C_DRAWING_KEYS:
+            for _d in drawings:
+                _r = _d.get("rect")
+                if _r is not None and not _r.is_empty and max(_r.width, _r.height) <= 16.0:
+                    _hf = bool(getattr(_d, "fill", None)) or \
+                        (getattr(_d, "type", "") in ("f", "fs"))
+                    vec_rects.append((_r, _hf))
         # L0 数据源：整页文本层 span（与 _elements_in_block 同一坐标系，均在 remove_rotation 之后）
         ctx_spans: List[Tuple[str, Any, str, float]] = []
         try:
@@ -956,7 +1499,8 @@ def extract_logical_blocks(pdf_path: str, page_index: int = 0,
                 b["bbox_norm"] = [x0 / W, y0 / H, (x1 - x0) / W, (y1 - y0) / H]
                 b["area_pct"] = (x1 - x0) * (y1 - y0) / (W * H) if (W and H) else 0.0
             meta: Dict[str, Any] = {}
-            els = _elements_in_block(page, bb, W, H, img_rects, ocr_on=ocr_on, meta=meta, ctx=ctx)
+            els = _elements_in_block(page, bb, W, H, img_rects, ocr_on=ocr_on, meta=meta, ctx=ctx,
+                                     vec_rects=vec_rects)
             # 【2026-10-05 元素级人工改写】override replace_elements：outline_ocr 对转曲
             #   小字的形近误读（63「APP下载」→「APP下戴」）按 _core_norm 全等改写；
             #   在 parts/name 计算前生效，块名随元素自然更新。
@@ -965,9 +1509,9 @@ def extract_logical_blocks(pdf_path: str, page_index: int = 0,
                     t = _core_norm(e.get("text", ""))
                     if not t:
                         continue
-                    for f, rep in replace_pairs:
+                    for f, _rep in replace_pairs:
                         if t == f:
-                            e["text"] = rep
+                            e["text"] = _rep
                             meta["override_replaced"] = meta.get("override_replaced", 0) + 1
             # 【2026-10-01 元素级人工剔除】override drop_elements：
             #   OCR 对纯图形（散热槽纹等）的幻觉读法（63「昆日图公司/昆日公公司」）按
@@ -977,6 +1521,30 @@ def extract_logical_blocks(pdf_path: str, page_index: int = 0,
                 els = [e for e in els if _core_norm(e.get("text", "")) not in drop_norms]
                 if len(els) != _before:
                     meta["override_dropped"] = _before - len(els)
+            # 【2026-10-14 元素级人工补录】override add_elements：块级 OCR 对细线空心
+            #   小字/单字符的漏检（48 实证：RS485/A/B/1/2 块级检出 0，紧裁剪直测与
+            #   矢量路径法确认在图）按人工给定框补录为参与元素；bbox 中心落入块内才
+            #   并入；在 parts/name 计算前生效，块名随元素自然更新。
+            if add_elements:
+                for _ae in add_elements:
+                    _ab = _ae.get("bbox_pt")
+                    if _ab is None and _ae.get("_norm"):
+                        _nx, _ny, _nw, _nh = (min(max(float(v), 0.0), 1.0) for v in _ae["_norm"])
+                        _ab = [_nx * W, _ny * H, (_nx + _nw) * W, (_ny + _nh) * H]
+                    if not _ab or len(_ab) != 4:
+                        continue
+                    _cx, _cy = (_ab[0] + _ab[2]) / 2.0, (_ab[1] + _ab[3]) / 2.0
+                    if not (bb[0] <= _cx <= bb[2] and bb[1] <= _cy <= bb[3]):
+                        continue
+                    els.append({
+                        "kind": "curve_text", "text": _ae["text"],
+                        "ocr_conf": float(_ae.get("conf", 1.0)),
+                        "bbox_norm": [round(_ab[0] / W, 6), round(_ab[1] / H, 6),
+                                      round((_ab[2] - _ab[0]) / W, 6),
+                                      round((_ab[3] - _ab[1]) / H, 6)],
+                        "participate": 1, "source": "override_add",
+                    })
+                    meta["override_added"] = meta.get("override_added", 0) + 1
             # 阅读序：从上到下、从左到右
             parts = [e for e in els if e["participate"] == 1 and e["text"]]
             parts.sort(key=lambda e: (e["bbox_norm"][1] if e["bbox_norm"] else 9,
@@ -1135,14 +1703,16 @@ def main(argv: List[str]) -> int:
     ovr = None
     drops = None
     replaces = None
+    adds = None
     if override:
         if not os.path.exists(override):
             print("override 文件不存在：%s" % override)
             return 2
-        ovr, drops, replaces = _load_override(override)
+        ovr, drops, replaces, adds = _load_override(override)
 
     res = extract_logical_blocks(pdf, ocr_on=not no_ocr, override_blocks=ovr,
-                                 drop_elements=drops, replace_elements=replaces)
+                                 drop_elements=drops, replace_elements=replaces,
+                                 add_elements=adds)
     if json_only:
         # C# 侧 V2Python.RunAsync 用 ExtractJson 切「首个 { 到最后 }」，
         # 若再打印摘要行会被包进 JSON 区间 → 必须独占 stdout。

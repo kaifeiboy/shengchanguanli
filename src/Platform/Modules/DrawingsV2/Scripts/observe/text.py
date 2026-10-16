@@ -47,9 +47,13 @@ class TextRegion:
     bbox: list          # [x0, y0, x1, y1] 像素
     norm_bbox: list     # [x, y, w, h]
     angle: float
+    # 【2026-10-09 字符级定位】本行墨色段的**归一化** x 区间（除以整图宽，与 norm_bbox[0] 同基准）。
+    # 段 = 二值化后列投影得到的连续墨色列区间，供下游把「文本差异」精确框到字符级
+    # （按宽度估算会差 ±1 字符，见 docs 2026-10-09 记录）。为空表示未能可靠分割（下游回退估算）。
+    ink_runs: list = None  # type: ignore[assignment]
 
     def to_dict(self) -> dict:
-        return {
+        d = {
             "id": self.id,
             "text": self.text,
             "conf": round(self.conf, 4),
@@ -57,6 +61,85 @@ class TextRegion:
             "norm_bbox": self.norm_bbox,
             "angle": round(self.angle, 2),
         }
+        if self.ink_runs:
+            d["ink_runs"] = self.ink_runs
+        return d
+
+
+# ================= 字符级定位：墨色段分割 =================
+# 【2026-10-09】照片侧整行粘连时，OCR 只给一个行框、无字级坐标。原先按「字符宽度加权」估算
+# 差异区间，实测偏差可达 ±1 字符（记录 1516：汉字真实宽≈1.5 个 ASCII 单位，按 CJK=2 估算累计偏 80px，
+# 恰好把红框从真正不同的 A 上挪开了）。故改为在文本行 bbox 内做**列投影**取真实墨色段边界：
+#   1) 行内按 Otsu 自适应二值化（激光标记深浅不均，全局阈值不稳）；
+#   2) 列投影求连续墨色列区间，宽度 <MIN_RUN_PX 的噪点丢弃；
+#   3) 用「中位段宽」筛碎片：真实字符宽度量级相近，若中位段宽 <MIN_MEDIAN_PX 说明是纹理/噪声
+#      碎块（实测正常文字行中位段宽 ≥10px，纹理背景 <4px），此时返回空由下游回退宽度估算。
+#      ⚠️ 不可用「墨色面积/行宽」当判据：密集文字行覆盖率天然很高（实测 1516 达0.767），
+#      用面积比会把正常行误杀为「破碎」（已踩坑，勿再改回面积比）。
+MIN_RUN_PX = 2          # 段最小宽度（px）：窄于此视为噪点
+MIN_RUNS = 2            # 段数下限：少于 2 段无意义
+MIN_MEDIAN_PX = 5.0     # 中位段宽下限（px）：低于此判为纹理碎块，不可用
+
+
+def _ink_runs_in_band(band: np.ndarray) -> list:
+    """在文本行条带内做列投影，返回墨色段的 [x0, x1)（band 像素坐标）。"""
+    if band is None or band.size == 0:
+        return []
+    if band.ndim == 3:
+        g = cv2.cvtColor(band, cv2.COLOR_BGR2GRAY)
+    else:
+        g = band
+    if g.shape[0] < 3 or g.shape[1] < 3:
+        return []
+    try:
+        _, bw = cv2.threshold(g, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
+    except Exception:
+        return []
+    col = (bw > 0).sum(axis=0)
+    runs = []
+    i = 0
+    n = len(col)
+    while i < n:
+        if col[i] > 0:
+            j = i
+            while j < n and col[j] > 0:
+                j += 1
+            if j - i >= MIN_RUN_PX:
+                runs.append((i, j))
+            i = j
+        else:
+            i += 1
+    return runs
+
+
+def attach_ink_runs(texts, bgr) -> None:
+    """给每个 TextRegion 就地补 ink_runs（**归一化** x 区间，与 norm_bbox 同基准；失败则留 None）。"""
+    if not texts or bgr is None:
+        return
+    H, W = bgr.shape[:2]
+    for t in texts:
+        try:
+            bb = getattr(t, "bbox", None)
+            if not bb or len(bb) < 4:
+                continue
+            x0 = max(0, int(round(float(bb[0]))))
+            y0 = max(0, int(round(float(bb[1]))))
+            x1 = min(W, int(round(float(bb[2]))))
+            y1 = min(H, int(round(float(bb[3]))))
+            if x1 - x0 < 3 or y1 - y0 < 3:
+                continue
+            band = bgr[y0:y1, x0:x1]
+            runs = _ink_runs_in_band(band)
+            if len(runs) < MIN_RUNS:
+                continue
+            widths = sorted(b - a for a, b in runs)
+            if widths[len(widths) // 2] < MIN_MEDIAN_PX:
+                continue    # 碎片状（纹理/噪声），不可用
+            # 输出**归一化** x（除以整图宽），与 norm_bbox[0] 同基准 → 下游无需知道像素尺寸
+            t.ink_runs = [[round((x0 + a) / W, 6), round((x0 + b) / W, 6)] for a, b in runs]
+        except Exception:
+            continue
+
 
 
 def _angle_of(box: np.ndarray) -> float:

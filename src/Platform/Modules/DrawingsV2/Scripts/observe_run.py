@@ -29,6 +29,7 @@ except Exception:
 
 from observe.pipeline import observe_file  # noqa: E402
 from observe.verify import verify_file  # noqa: E402
+from observe.reocr import reocr_file  # noqa: E402
 
 
 def main(argv=None) -> int:
@@ -51,13 +52,28 @@ def main(argv=None) -> int:
     v.add_argument("--json-only", action="store_true")
     v.add_argument("--indent", type=int, default=2)
 
+    # reocr：缺标红二次局部重 OCR（m2.7）。输入 --regions 为 norm_bbox 列表
+    # [[x,y,w,h], ...] 或 {"regions": [[x,y,w,h], ...]}，输出各区域 OCR 文本。
+    r = sub.add_parser("reocr", help="缺标红二次局部重 OCR（落点区域高倍放大+降噪）")
+    r.add_argument("image")
+    r.add_argument("--regions", required=True, help="区域清单 JSON 文件路径（norm_bbox 列表）")
+    r.add_argument("-o", "--out", default=None)
+    r.add_argument("--no-warp", action="store_true")
+    r.add_argument("--json-only", action="store_true")
+    r.add_argument("--indent", type=int, default=2)
+
     a = ap.parse_args(argv)
     if a.cmd == "observe":
         doc = observe_file(a.image, do_warp=not a.no_warp)
-    else:
+    elif a.cmd == "verify":
         with open(a.regions, "r", encoding="utf-8") as f:
             regions = json.load(f)
         doc = verify_file(a.image, regions, do_warp=not a.no_warp)
+    else:
+        with open(a.regions, "r", encoding="utf-8") as f:
+            raw = json.load(f)
+        regions = raw["regions"] if isinstance(raw, dict) and "regions" in raw else raw
+        doc = reocr_file(a.image, regions)
     text = json.dumps(doc, ensure_ascii=False, indent=a.indent)
     if a.out:
         os.makedirs(os.path.dirname(os.path.abspath(a.out)) or ".", exist_ok=True)

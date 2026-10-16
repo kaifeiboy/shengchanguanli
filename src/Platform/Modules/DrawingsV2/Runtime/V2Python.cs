@@ -172,6 +172,71 @@ public sealed class V2Python
     }
 
     /// <summary>
+    /// 缺标红二次局部重 OCR（m2.7-reocr-miss）：对若干已映射落点的照片区域做高倍放大 + 降噪重 OCR，
+    /// 返回每个区域的 OCR 文本列表（text/conf）。区域以 norm_bbox 列表（[x,y,w,h] ∈ [0,1]）传入。
+    ///
+    /// <para>调用方（V2Service）据此判断落点区域是否真的存在声明文本，
+    /// 命中则把「缺标红」翻绿，纠正整图盲 OCR 漏检导致的 1721 类误红。</para>
+    /// </summary>
+    public async Task<IReadOnlyList<IReadOnlyList<ReOcrText>>> ReOcrAsync(
+        string photoPath, IReadOnlyList<double[]> regions, CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(photoPath)) throw new V2Exception("photoPath 为空");
+        if (!File.Exists(photoPath)) throw new V2Exception($"照片不存在：{photoPath}");
+        if (regions is null || regions.Count == 0) return Array.Empty<IReadOnlyList<ReOcrText>>();
+
+        // 区域清单落临时文件（避免命令行长度/转义问题），复用 RunAsync 噪声防御。
+        var regPath = Path.Combine(Path.GetTempPath(), $"v2_reocr_{Guid.NewGuid():N}.json");
+        var payload = regions.Select(r => new[] { r[0], r[1], r[2], r[3] }).ToArray();
+        File.WriteAllText(regPath, JsonSerializer.Serialize(payload));
+        try
+        {
+            var json = await RunAsync(new[] { "reocr", photoPath, "--regions", regPath, "--json-only" }, ct,
+                ObserveScriptPath, _photoTimeoutMs, "observe 二次重OCR");
+            using var doc = JsonDocument.Parse(json);
+            var result = new List<IReadOnlyList<ReOcrText>>();
+            if (doc.RootElement.TryGetProperty("regions", out var arr) && arr.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var item in arr.EnumerateArray())
+                {
+                    var texts = new List<ReOcrText>();
+                    if (item.TryGetProperty("texts", out var ts) && ts.ValueKind == JsonValueKind.Array)
+                    {
+                        foreach (var t in ts.EnumerateArray())
+                        {
+                            var text = t.TryGetProperty("text", out var te) && te.ValueKind == JsonValueKind.String
+                                ? te.GetString()! : "";
+                            var conf = t.TryGetProperty("conf", out var cf) && cf.ValueKind == JsonValueKind.Number
+                                ? cf.GetDouble() : 0.0;
+                            // 【P2a 2026-10-13】带回检出框与方向角（原实现丢弃 norm_bbox）：
+                            //   仿射映射输出轴对齐矩形，对旋转 90° 的竖排文字会失真
+                            //   （实测 AC-N 照片真值竖长 170x290 而落点框横长 241x100），
+                            //   命中时用本框替换 → 位置精确 ~2px 且形状正确。
+                            double[]? nb = null;
+                            if (t.TryGetProperty("norm_bbox", out var nbe) && nbe.ValueKind == JsonValueKind.Array
+                                && nbe.GetArrayLength() >= 4)
+                            {
+                                nb = new double[4];
+                                for (int i = 0; i < 4; i++)
+                                    nb[i] = nbe[i].ValueKind == JsonValueKind.Number ? nbe[i].GetDouble() : 0.0;
+                            }
+                            var angle = t.TryGetProperty("angle", out var an) && an.ValueKind == JsonValueKind.Number
+                                ? an.GetDouble() : 0.0;
+                            texts.Add(new ReOcrText { Text = text, Conf = conf, Norm = nb, Angle = angle });
+                        }
+                    }
+                    result.Add(texts);
+                }
+            }
+            return result;
+        }
+        finally
+        {
+            try { File.Delete(regPath); } catch { }
+        }
+    }
+
+    /// <summary>
     /// 逻辑图块提取（P2 · 方案 §4），返回 <c>logical-blocks/1</c> JSON 文本。
     ///
     /// <para>几何层复用 v8.4 部位分离（轮廓骨架 8-连通 + 空白走廊切分），语义层做
@@ -412,4 +477,60 @@ public sealed class V2Python
     }
 
     private static string Trunc(string s, int n) => s.Length <= n ? s : s[..n] + "…";
+}
+
+/// <summary>二次重 OCR 的单条结果（m2.7-reocr-miss）。</summary>
+public sealed record ReOcrText
+{
+    public string Text { get; init; } = "";
+    public double Conf { get; init; }
+
+    /// <summary>【P2a】检出框（归一化 [x,y,w,h]，全局照片坐标）。null = Python 未回传。</summary>
+    public double[]? Norm { get; init; }
+
+    /// <summary>【P2c】OCR 报告的方向角（度）。⚠ 实测**不可靠**：RapidOCR 四点框点序不保证
+    /// 「上边缘」在前，`_angle_of` 读 pts[0]→pts[1] 对竖排文字会返回 ~0（实测 AC-N 真值
+    /// 152x273 明显竖长，angle 却是 0.00）→ 保留字段仅作诊断，**不参与竖排判定**。</summary>
+    public double Angle { get; init; }
+
+    /// <summary>检出框宽（归一化）；无框时 0。</summary>
+    public double W => Norm is { Length: 4 } ? Norm[2] : 0.0;
+
+    /// <summary>检出框高（归一化）；无框时 0。</summary>
+    public double H => Norm is { Length: 4 } ? Norm[3] : 0.0;
+
+    /// <summary>【P2c】是否竖排 —— **唯一可用信号：检出框自身的宽高比**（w/h）。
+    ///
+    /// <para><b>为什么不能用别的（用户纠错，已实测逐条证伪）</b>：
+    ///  · OCR <see cref="Angle"/>：RapidOCR 四点框点序不保证「上边缘」在前，
+    ///    <c>_angle_of</c> 读 pts[0]→pts[1] 对竖排文字返回 ~0（实测 AC-N 真值
+    ///    152x273 明显竖长，angle 却是 0.00）。
+    ///  · 图纸侧元素 bbox：记录的是「旋转校正后回算到页面坐标的形状」，
+    ///    实测 AC-N 图纸 w/h=1.82（横长）而照片真值 0.59（竖长），完全相反。
+    ///  · 图纸侧 <c>source=outline_ocr</c>：是原向横排与旋转转曲**合并后统一打的标签**
+    ///    （logical_blocks.py:1080 <c>_ocr_hits=_orig_hits+_rot_hits</c>、L1107 打标），
+    ///    落库后无法区分是横排还是旋转。
+    ///  · 「文字所在块/轮廓是否竖向」：与「文字本身是否竖排」**并无必然关系**——
+    ///    转曲轮廓簇是字形几何（一字一簇时簇近似方形），不含排版方向信息。</para>
+    ///
+    /// <para><b>实测标定（生产 reocr 链路，30 条真实检出）</b>：
+    /// 竖排 AC 标记（AC-L/AC-N）w/h ∈ [0.722, 0.923]；
+    /// 横排文本（85 / S485 / 485 / 合并框 "AC-N AC-L"）w/h ∈ [1.679, 2.828]。
+    /// 两簇完全分离，取阈值 1.20（远离 1.0，两侧余量分别 0.28 / 0.48）。
+    /// 下方 MIN_SIDE 为面积门槛，避免几个像素的噪声框宽高比乱跳。</para></summary>
+    public bool IsVertical
+    {
+        get
+        {
+            var w = W;
+            var h = H;
+            if (h <= 1e-9) return false;
+            // 面积门槛：归一化框宽高各需 >0.008（约 25px@3072 / 33px@4096），太小不判方向
+            if (w < 0.008 && h < 0.008) return false;
+            return (w / h) < VERTICAL_ASPECT_MAX;
+        }
+    }
+
+    /// <summary>竖排判据阈值：检出框 w/h &lt; 此值判为竖排（实测两簇分界在 0.92~1.68 之间，取 1.20）。</summary>
+    public const double VERTICAL_ASPECT_MAX = 1.20;
 }

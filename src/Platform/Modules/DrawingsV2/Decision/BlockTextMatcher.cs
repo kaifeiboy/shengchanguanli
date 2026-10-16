@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Text.Json;
@@ -42,6 +42,13 @@ public static class BlockTextMatcher
     private const double ContainRatio = 0.6;  // 包含关系：短/长 ≥0.6 才算相似命中
     private const int MinTextLen = 2;         // 过短噪声串不参与检索（与 Python _is_valid_marking 同口径）
     private const int MinContainLen = 4;      // 实证修正一：包含判据的最短 needle（低于此必须全等，防短串假命中）
+    /// <summary>【2026-10-09 型号多字母修正】照片 token 边界外「多出段」判红的最大长度。
+    /// ≤该长度且不属于块内其它内容 → 视为「本元素多打了字」→ 红；否则视为整行粘连/邻项粘连 → 绿。
+    /// <para><b>阈值 1（实测标定，勿轻易放宽）</b>：用户诉求是「型号多了一个字母」这类**单字符**溢出。
+    /// 实测比对：取 1 时4 个关键用例全对；放宽到 2 或 3 会把 pid66「YCWA15NC」误判红——
+    /// 照片 OCR 读成 "YCWA15NCBQ…"（BQ 是邻项噪声粘连），属粘连而非本元素多字。
+    /// 另：「服务热线」「400-860-1111」触行尾时溢出段是整行（≥7 字符），任何阈值下都判绿。</para></summary>
+    private const int OverflowMaxLen = 1;
     private const double LowConfOcr = 0.60;   // 元素 OCR 置信低于此 → 命中仍判绿（仅标注低置信，文本命中不降黄；黄仅图标/QR）
     private const int MinPhotoTextsForRed = 3;// 召回不足诊断阈值：照片有效文本少于此记 degraded（文本差异仍判红）
 
@@ -59,6 +66,8 @@ public static class BlockTextMatcher
         public string Key { get; set; } = "";
         public double? Conf { get; set; }
         public double[]? Norm { get; set; }
+        /// <summary>【2026-10-09 字符级定位】该行墨色段的像素 x 区间（列投影），null 表示未提供。</summary>
+        public List<double[]>? InkRuns { get; set; }
     }
 
     /// <summary>照片侧检出的码/图标（observe/1 的 codes[]：type / data / bbox / conf）。
@@ -134,9 +143,26 @@ public static class BlockTextMatcher
                     norm[i] = nb[i].ValueKind == JsonValueKind.Number ? nb[i].GetDouble() : 0.0;
             }
 
-            list.Add(new PhotoText { Text = text, Key = TextNormalizer.LooseKey(text), Conf = conf, Norm = norm });
+            list.Add(new PhotoText { Text = text, Key = TextNormalizer.LooseKey(text), Conf = conf, Norm = norm,
+                                    InkRuns = ReadInkRuns(t) });
         }
         return list;
+    }
+
+    /// <summary>从 observe/1 文本项读 ink_runs（列投影墨色段，**归一化** x 区间，与 norm_bbox 同基准）。
+    /// 【2026-10-09 字符级定位】用于把文本差异精确框到字符级；缺失时下游回退宽度加权估算。</summary>
+    private static List<double[]>? ReadInkRuns(JsonElement t)
+    {
+        if (!t.TryGetProperty("ink_runs", out var ir) || ir.ValueKind != JsonValueKind.Array) return null;
+        var list = new List<double[]>();
+        foreach (var r in ir.EnumerateArray())
+        {
+            if (r.ValueKind != JsonValueKind.Array || r.GetArrayLength() < 2) continue;
+            double a = r[0].ValueKind == JsonValueKind.Number ? r[0].GetDouble() : 0;
+            double b = r[1].ValueKind == JsonValueKind.Number ? r[1].GetDouble() : 0;
+            if (b > a) list.Add(new[] { a, b });
+        }
+        return list.Count >= 2 ? list : null;
     }
 
     /// <summary>从 observe/1 文档取照片质量（quality：usable / reasons / ocr_texts / sharpness）。</summary>
@@ -176,6 +202,17 @@ public static class BlockTextMatcher
         // —— P4 照片侧落点 ——
         public double[]? PhotoNorm { get; set; }   // 照片侧归一化框（[x,y,w,h]）；null = 无照片坐标（L3 不画框）
         public string MappingLevel { get; set; } = "";  // L2=照片侧直接检出框；L3=无照片坐标（块有照片无/码缺失）
+        /// <summary>【2026-10-09 A方案·图标相邻文本】本文本元素命中绿来自「剥离相邻图标 OCR 并入的首/尾字符」，
+        /// 前缀归因图标已存在。调用方（Match）据此把相邻 c 类图标翻绿。仅当块内声明相邻 icon 时可能置位。</summary>
+        public bool IconPrefixConsumed { get; set; }
+        /// <summary>【P2c 2026-10-13】true = 该元素所在文本为**竖排**（旋转 90°）。
+        /// <para>背景：仿射映射只对框中心做变换、输出轴对齐矩形，**旋转信息被丢弃** →
+        /// 竖排文字被画成横框（实测 AC-N 照片真值竖长 170x290 / w-h=0.59，而落点框是
+        /// 横长 241x100 / w-h=2.42，形状完全失真）。</para>
+        /// <para>⚠ 两侧契约里方向信息本来就缺（DB <c>v2_block_elements</c> 无 angle 字段），
+        /// 本字段是首个把方向带进判定的通道：仅在「二次重 OCR 命中」时按检出框的 angle 置位，
+        /// 供 H5 画旋转框/竖排标签。未命中时保持 false（不猜）。</para></summary>
+        public bool Vertical { get; set; }
     }
 
     public sealed class BlockVerdict
@@ -279,10 +316,32 @@ public static class BlockTextMatcher
                 BlockNorm = ToDouble(b.Norm)   // 命中块图纸页级框：H5 图纸画布高亮整体区域
             };
 
-            foreach (var el in b.Elements)
+            // 图标相邻文本识别（照片侧图标常被 OCR 并入相邻文本首/尾字符，如 N 图标 + "NFC" → "NNFC"）。
+            // 仅当块内声明相邻 icon 元素时启用后续前缀剥离（精度护栏：无相邻 icon 的文本一律不触发）。
+            var iconAdj = ComputeIconAdjacency(b);          // 文本元素下标 → 相邻 icon 元素下标
+            var iconsToFlip = new HashSet<int>();
+            var iconPhotoNorm = new Dictionary<int, double[]?>();
+            // 【2026-10-09 型号多字母修正】块内其它参与文本元素的 key 集合：用于判定「照片边界溢出段
+            //   是否其实是块内另一条内容垫在行尾/行首」（那是粘连，不是本元素多字）→ 避免误伤判红。
+            var blockKeysAny = new Dictionary<string, bool>(StringComparer.Ordinal);
+            foreach (var e0 in b.Elements)
             {
-                var ev = JudgeElement(el, photoUsable, degraded, b.LowConf, codesList);
+                if (e0.Kind is "qr" or "icon" || !e0.Participate) continue;
+                var k0 = TextNormalizer.LooseKey(e0.Text);
+                if (k0.Length > 0) blockKeysAny[k0] = true;
+            }
+
+            for (int ei = 0; ei < b.Elements.Count; ei++)
+            {
+                var el = b.Elements[ei];
+                bool hasAdj = iconAdj.ContainsKey(ei);
+                var ev = JudgeElement(el, photoUsable, degraded, b.LowConf, codesList, hasAdj, blockKeysAny);
                 bv.Elements.Add(ev);
+                if (hasAdj && ev.IconPrefixConsumed)
+                {
+                    iconsToFlip.Add(iconAdj[ei]);
+                    iconPhotoNorm[iconAdj[ei]] = ev.PhotoNorm;
+                }
                 bool isCode = ev.Kind is "qr" or "icon";
                 if (isCode)
                 {
@@ -300,6 +359,24 @@ public static class BlockTextMatcher
                         default: bv.NGray++; break;
                     }
                     if (ev.Color == Green) bv.NHit++;   // 命中=绿才计入块得分（文本差异红、icon/QR黄均不计）
+                }
+            }
+
+            // 翻绿被「相邻图标 OCR 前缀」命中归因的 icon 元素：剥离前缀后文本命中 → 图标已在照片中
+            //（OCR 并入相邻文本），存在性成立 → 由黄翻绿。仅作用于 ComputeIconAdjacency 认定的相邻 icon。
+            foreach (var iconIdx in iconsToFlip)
+            {
+                var iev = bv.Elements[iconIdx];
+                if (iev.Color != Green)
+                {
+                    iev.Color = Green;
+                    iev.Hit = true;
+                    iev.PhotoText = "图标";
+                    iev.PhotoNorm = iconPhotoNorm.TryGetValue(iconIdx, out var pn) ? pn : iev.PhotoNorm;
+                    iev.MappingLevel = "L2";
+                    iev.Reason = "图标：照片 OCR 将图标并入相邻文本（如 NNFC），剥离前缀后相邻文本命中 → 图标已存在（粗判，仅验存在性，不比图案）";
+                    bv.NCodeMissing--;
+                    bv.NCodeOk++;
                 }
             }
 
@@ -475,7 +552,8 @@ public static class BlockTextMatcher
 
     private static ElementVerdict JudgeElement(V2Store.LogicalElementView el,
                                                List<PhotoText> photo, bool degraded, bool blockLowConf,
-                                               IReadOnlyList<PhotoCode> codes)
+                                               IReadOnlyList<PhotoCode> codes, bool hasAdjacentIcon,
+                                               Dictionary<string, bool> blockKeysAny)
     {
         var ev = new ElementVerdict
         {
@@ -522,14 +600,86 @@ public static class BlockTextMatcher
         var exact = photo.FirstOrDefault(p => string.Equals(p.Key, key, StringComparison.Ordinal));
         if (exact is not null) return Hit(ev, exact, lowConf, blockLowConf, el.OcrConf, "命中：文本一致", codes);
 
-        // 2) 【实证修正一】照片整行串包含块内内容（needle ≥4）→ 命中
+        // 2) 【2026-10-09 A方案·图标相邻文本】照片侧相邻图标常被 OCR 并入相邻文本的首/尾字符
+        //   （如 N 图标 + "NFC" → "NNFC"，或整行粘连 "...NNFC"）。剥离首/尾单字符后，若剩余核心以本内容
+        //   起止（图标在边界）→ 命中绿，前缀归因图标存在性（相邻 c 类图标翻绿见 Match 循环后处理）。
+        //   ⚠ 精度护栏：仅当块内声明相邻 icon 元素（ComputeIconAdjacency）时启用；无相邻 icon 的文本
+        //      一律不触发，对其它图纸/正常文本零泛化风险。专治短内容（key < MinContainLen=4）被图标
+        //      前缀顶掉、落入规则 4「包含关系但不一致→红」的误标（实例：NFC）。
+        //   ★【2026-10-09 排序修正】本规则必须**前置于规则 2'**（下方"包含内含"判据）：
+        //      NNFC 中 NFC 顶在 token 尾部，若先走 2'会被判「触边界 → 多字 → 红」而假红；
+        //      本规则带图标邻接护栏、更精确，故优先命中→ 绿，图标同时翻绿。
+        if (hasAdjacentIcon && key.Length >= MinTextLen)
+        {
+            foreach (var p in photo)
+            {
+                if (p.Text.Length < key.Length + 1) continue;            // 必须比块内容多至少 1 字符（图标被并入）
+                string fcKey = TextNormalizer.LooseKey(p.Text.Substring(1));     // 去首字符
+                if (fcKey.Length >= key.Length
+                    && (fcKey.StartsWith(key, StringComparison.Ordinal) || fcKey.EndsWith(key, StringComparison.Ordinal)))
+                    return HitIconPrefixed(ev, p, lowConf, blockLowConf, el.OcrConf, codes,
+                        "命中：照片 OCR 将相邻图标（单字符）并入本文本边界，剥离该字符后内容一致 → 前缀归因图标已存在（粗判，仅验存在性）");
+                string bcKey = TextNormalizer.LooseKey(p.Text.Substring(0, p.Text.Length - 1));  // 去尾字符
+                if (bcKey.Length >= key.Length
+                    && (bcKey.StartsWith(key, StringComparison.Ordinal) || bcKey.EndsWith(key, StringComparison.Ordinal)))
+                    return HitIconPrefixed(ev, p, lowConf, blockLowConf, el.OcrConf, codes,
+                        "命中：照片 OCR 将相邻图标（单字符）并入本文本边界，剥离该字符后内容一致 → 后缀归因图标已存在（粗判，仅验存在性）");
+            }
+        }
+
+        // 2')【实证修正一】照片整行串包含块内内容（needle ≥4）→ 命中
         //    场景：照片 OCR 把整条铭牌读成一行，图纸块内是逐条元素。
+        //    ⚠【2026-10-09 修正·型号多字母假绿】用户明确：「打标内多了一个字母不符合预期，
+        //      应在不同位置做出红色标示」。此前「包含」不分形态，PC-P1HVQ ⊂ PCP1HVQA（型号多A）
+        //      也被判绿。修正为**分级**判定，避免误伤正常的整行粘连：
+        //      · key 触到 token 首/尾，**且溢出很短（≤OverflowMaxLen 字符）且不是块内其它元素**
+        //        → 判红（照片该内容多打了字 = 真实文本差异，如型号多一字母）。
+        //      · 其余情形（溢出很长 / 溢出本身是块内另一条内容，如「服务热线」垫在行尾、
+        //        OCR 把 BQ 粘进 YCWA15NC→YCWA15NCBQ）→ 维持判绿（属粘连/误读，不是本元素多字）。
         if (key.Length >= MinContainLen)
         {
             var host = photo.FirstOrDefault(p => p.Key.Length > key.Length
                                                   && p.Key.Contains(key, StringComparison.Ordinal));
             if (host is not null)
-                return Hit(ev, host, lowConf, blockLowConf, el.OcrConf, "命中：照片文本包含该内容（整行粘连场景）", codes);
+            {
+                int at = host.Key.IndexOf(key, StringComparison.Ordinal);
+                bool startsAtBoundary = at == 0;                           // key 顶到 token 开头 → 外侧多出字符
+                bool endsAtBoundary = at + key.Length >= host.Key.Length; // key 顶到 token 结尾 → 外侧多出字符
+                if (!startsAtBoundary && !endsAtBoundary)
+                    return Hit(ev, host, lowConf, blockLowConf, el.OcrConf, "命中：照片文本包含该内容（整行粘连场景）", codes);
+
+                // 触到边界 → 计算「紧邻 key 的连续溢出段」，判是否为「本元素多打了字」
+                //   ⚠ 溢出段必须**截到块内其它元素的起点为止**，不能直接取整行剩余：
+                //   否则 PC-P1HVQ ⊂ "PCP1HVQA服务热线…" 的溢出会算成整行（长度 >OverflowMaxLen）
+                //   而被误放行。截断后PC-P1HVQ 的溢出= "A"（真差异→红），
+                //   而「服务热线」触尾时的溢出 = "PCP1HVQA"（整段都是块内另一元素内容 → 不判红）。
+                string overflow = AdjacentOverflow(host.Key, key, at, startsAtBoundary, blockKeysAny, el.Text);
+                bool shortOverflow = overflow.Length > 0 && overflow.Length <= OverflowMaxLen;
+                // 溢出段若本身就是块内另一条内容（如「服务热线」「NFC便捷控制」垫在行尾），
+                // 说明是粘连顺序问题，不是本元素多字 → 仍判绿。
+                bool overflowIsOtherMarking = overflow.Length >= MinContainLen
+                    && blockKeysAny.ContainsKey(overflow);
+                if (!shortOverflow || overflowIsOtherMarking)
+                    return Hit(ev, host, lowConf, blockLowConf, el.OcrConf, "命中：照片文本包含该内容（整行粘连场景）", codes);
+
+                // 短溢出且非块内其它内容 → 照片侧多打了字→ 文本差异 → 红
+                ev.Color = Red;
+                ev.PhotoText = host.Text;
+                ev.PhotoNorm = TrimCodeOverlap(host.Norm, codes);
+                ev.MappingLevel = "L2";
+                ev.Reason = $"包含但非完整内含（照片该内容多出「{overflow}」→ 文本差异→红）";
+                // ★ 字符级定位（2026-10-09 用户要求「把差异定位到字符」+「只框不一样的字符」）：
+                //   整行粘连场景下 host.Norm 覆盖整行（如"PC-P1HVQA 服务热线400-860-1111 NNFC"
+                //   一个 OCR 框），直接拿来当红框会把整行标红。收窄到**差异字符本身**（如那个 A）。
+                //   两 级：L2 优先用 observe 侧列投影出的真实墨色段边界（host.InkRuns）夹取；
+                //      缺失时才回退 L1 字符宽度加权估算（CJK=2/ASCII=1）。
+                //   ⚠ L1 估算误差实测可达 ±1 字符（汉字真实宽≈1.5 个 ASCII 单位，按 CJK=2 累计偏 80px，
+                //      恰把红框从真正不同的 A 上挪开 → 框住了吻合部分）。故有 InkRuns 时必须走 L2。
+                var narrow = NarrowToCharDiff(host, key, at, startsAtBoundary, blockKeysAny, el.Text);
+                if (narrow is { Length: 4 }) ev.PhotoNorm = narrow;
+                ev.MappingLevel = "L2";
+                return ev;
+            }
         }
 
         // 3) 相似：长度 ≥6 且编辑距离 ≤1 → 文本差异（部分不同）→ 红（记最近照片文本供 P4 字符级对齐）
@@ -626,6 +776,311 @@ public static class BlockTextMatcher
         return ev;
     }
 
+    /// <summary>字符视觉宽度权重：CJK 记 2、ASCII 记 1（用于把整行框按字符数比例切分）。
+    /// 实测 1491：等权（不区分 CJK）会让红框明显偏右——"PC-P1HVQA服务热线…"里4 个汉字
+    /// 占了实际宽度的一半以上，等权估算累积偏差盖过Q/A 交界。加权后基本对准。</summary>
+    private static double CharWidthUnits(char ch)
+    {
+        int cp = ch;
+        bool cjk = (cp >= 0x4E00 && cp <= 0x9FFF) || (cp >= 0x3400 && cp <= 0x4DBF)
+                || (cp >= 0x3000 && cp <= 0x303F) || (cp >= 0xFF00 && cp <= 0xFF60);
+        return cjk ? 2.0 : 1.0;
+    }
+
+    /// <summary>【2026-10-09 字符级差异定位】把整行 OCR 框收窄到**差异字符本身**（仅多出/缺失的那几个字）。
+    /// <para>仅在规则②「短溢出判红」路径调用（照片该内容多打了字）。两级实现：</para>
+    /// <list type="number">
+    /// <item><b>L2（优先，真实像素）</b>：host.InkRuns 非空时按墨色段夹取，双路径（2026-10-10 重修）：
+    ///   ① 段数==非空格字符数（1:1 分段）→ 直接按字符下标取段，零估算（实测 1564 精确命中 A）；
+    ///   ② 其余 → key 末端锚定：按字符宽度单位比例估算 key 末端在墨色跨度内的位置，取覆盖
+    ///   该位置的段、差异段取其后段（实测 1522：30 段≠26 字符，锚定后一段正是 A）。
+    ///   原单一公式「宽度比例×段数」把宽度分数当段数分数，段宽不均时系统性偏移一段
+    ///   （记录 1564 实证：红框偏到 Q 上、漏掉 A）。
+    /// <item><b>L1（回退，估算）</b>：无 InkRuns 时按字符宽度加权比例映射回 host.Norm。
+    ///   <b>精度声明</b>：CJK 记 2 单位、ASCII 记 1 单位是**近似**——实测汉字真实宽 ≈1.5 个 ASCII 单位，
+    ///   累计误差可达 ±1 字符。仅在无像素依据时使用。</item>
+    /// </list>
+    /// <para>两级都不可用（非正宽/退化整行/超半屏）时返回 null → 调用方保留整行框（宁宽勿缺，不丢标示）。</para>
+    /// </summary>
+    private static double[]? NarrowToCharDiff(PhotoText host, string key, int at,
+                                             bool startsAtBoundary, Dictionary<string, bool> blockKeysAny,
+                                             string? selfText)
+    {
+        if (host.Norm is not { Length: 4 } n) return null;
+        string hostKey = host.Key;
+        if (hostKey.Length == 0 || at < 0) return null;
+
+        // 定位差异字符区间：溢出的那一段（key 之后或之前）
+        // 用 el.Text 的 LooseKey 排除自身作为截断点（避免把本元素后续字符误当截断点）
+        var overflow = AdjacentOverflow(hostKey, key, at, startsAtBoundary, blockKeysAny, selfText);
+        if (overflow.Length == 0) return null;
+
+        int diffStart, diffEnd;   // 差异字符在 hostKey 中的下标区间 [diffStart, diffEnd)
+        if (startsAtBoundary)
+        {
+            diffStart = key.Length;                       // key 之后紧邻
+            diffEnd = diffStart + overflow.Length;
+        }
+        else
+        {
+            diffEnd = at;                                  // key 之前紧邻
+            diffStart = Math.Max(0, diffEnd - overflow.Length);
+        }
+        if (diffStart < 0 || diffEnd > hostKey.Length || diffEnd <= diffStart) return null;
+
+        // 目标红框区间 = **仅差异字符本身**。
+        // 【2026-10-09 用户明确】「只框不一样的那个字符」——框住整段 PC-P1HVQA 会把吻合部分一起标红。
+        //   绿框是整行框（可整行保留），红框只标差异字符，两者叠加即可清晰表达。
+        // ⚠ diffStart/diffEnd 是 **LooseKey 下标**（已去标点/空格），而 L2 需要 **原文字符下标**，
+        //   两者需换算（如 "PC-P1HVQA 服务热线…" 里 LooseKey 会去掉 '-' 与空格，索引会前移）。
+        if (!LooseRangeToTextRange(host.Text, hostKey, diffStart, diffEnd, out int tStart, out int tEnd))
+            return null;
+        int segStart = tStart;
+        int segEnd = tEnd;
+
+        // L2（优先，真实像素）：用 observe 侧列投影出的墨色段边界夹取。
+        //   【2026-10-10 记录 1564 重修】原单一公式「宽度比例 × 段数」把宽度分数当段数分数，
+        //   段宽不均（CJK=2 高估分母）时系统性偏移一段：1564 实证 25 段=25 字符严格 1:1，
+        //   红框偏到 Q（run[7]）上、漏掉真正的 A（run[8]）。现改双路径：
+        //   ① 段数==非空格字符数（1:1 分段）→ 直接按字符下标取段（零估算）；
+        //   ② 其余 → key 末端锚定（估算 key 末端位置落于哪段，差异段取其后段）。
+        var runs = host.InkRuns;
+        if (runs is { Count: >= 2 } && NarrowByInkRuns(runs, host.Text, segStart, segEnd, n, startsAtBoundary) is { } byRuns)
+        {
+            if (IsSaneNarrow(byRuns, n)) return byRuns;
+        }
+
+        // L1 回退：按字符宽度加权比例映射回 OCR 行框（仅在无墨色段时使用）
+        double total = 0;
+        var units = new double[hostKey.Length];
+        for (int i = 0; i < hostKey.Length; i++) { units[i] = CharWidthUnits(hostKey[i]); total += units[i]; }
+        if (total <= 0) return null;
+
+        double acc = 0, f0 = 0, f1 = 0;
+        bool got0 = false, got1 = false;
+        for (int i = 0; i < hostKey.Length; i++)
+        {
+            // L1 走LooseKey 下标（此处 segStart/segEnd 已是原文字符下标，故换回diff区间）
+            if (i == diffStart) { f0 = acc / total; got0 = true; }
+            acc += units[i];
+            if (i + 1 == diffEnd) { f1 = acc / total; got1 = true; break; }
+        }
+        if (!got0 || !got1) return null;
+
+        double x = n[0] + f0 * n[2];
+        double w = (f1 - f0) * n[2];
+        if (!IsSaneNarrow(new[] { x, n[1], w, n[3] }, n)) return null;
+        return new[] { x, n[1], w, n[3] };
+    }
+
+    /// <summary>【2026-10-10 双路径重写】按墨色段夹取差异字符的真实像素区间。
+    /// <para>路径①（1:1 分段直取）：段数 == 非空格字符数时，墨色段与字符一一对应
+    /// （空格不占墨无段；'-' 等可打印字符均有段），差异段下标 = 其前非空格字符数，零估算。
+    /// 实测 1564：25 段=25 字符，A=run[8] 精确命中（原公式偏到 run[7]=Q）。</para>
+    /// <para>路径②（key 末端锚定）：非 1:1 分段时，差异字符紧跟 key 墨色之后/之前。
+    /// 用宽度单位比例（CJK=2、ASCII=1、空格=0，仅作估算）把 key 末端（差异在 key 后）
+    /// 或 key 起点（差异在 key 前）的位置落在**墨色跨度**（首段起~末段止，勿用含边距的
+    /// 行框）上，取覆盖该位置的段 k：差异在 key 后 → 差异段 = k+1 .. k+溢出字符数；
+    /// 差异在 key 前 → 对称取前段。实测 1522（30 段≠26 字符）：key 末端估算 933px 落于
+    /// Q 段 [900,975)，其后一段正是 A [978,1048)。</para>
+    /// <para>已知边界：① 差异字符与 key 末字符粘成同一段时无法拆分（框偏宽，宁宽勿缺）；
+    /// ② 「一粘一裂」巧合使段数碰巧等于字符数时路径①可能偏 ±1 段（概率低，回归覆盖）。
+    /// 失败返回 null → 调用方回退 L1 宽度加权估算。</para>
+    /// </summary>
+    private static double[]? NarrowByInkRuns(List<double[]> runs, string hostText,
+                                            int charStart, int charEnd, double[] hostNorm,
+                                            bool diffAfterKey)
+    {
+        int nSeg = runs.Count;
+        if (nSeg < 2) return null;
+        int diffLen = charEnd - charStart;
+        if (diffLen <= 0) return null;
+
+        // ── 路径①：1:1 分段直取（2026-10-10 记录 1564 根因修复）──
+        // 原单一公式「preA/total × nSeg + SegBias」把宽度分数当段数分数：本行「服务热线」
+        // 按 CJK=2 计 8/29=27.6% 单位，实际墨宽占比仅约 20%，分母被高估 → 位置系统性左移
+        // 一段，红框框在 Q（run[7]=[725,809)）上、漏掉真正的 A（run[8]=[813,892)）。
+        int nonSpaceTotal = 0;
+        foreach (var ch in hostText) if (!char.IsWhiteSpace(ch)) nonSpaceTotal++;
+        if (nSeg == nonSpaceTotal)
+        {
+            int lo = -1, hi = -1, seen = 0;
+            for (int i = 0; i < hostText.Length; i++)
+            {
+                if (char.IsWhiteSpace(hostText[i])) continue;
+                if (i >= charStart && lo < 0) lo = seen;
+                if (i < charEnd) hi = seen;
+                if (i >= charEnd && lo >= 0) break;
+                seen++;
+            }
+            if (lo >= 0 && hi >= lo)
+            {
+                lo = System.Math.Max(0, lo);
+                hi = System.Math.Min(nSeg - 1, hi);
+                double x0 = runs[lo][0], x1 = runs[hi][1];
+                if (x1 > x0) return new[] { x0, hostNorm[1], x1 - x0, hostNorm[3] };
+            }
+            return null;   // 1:1 下标异常（本不应发生）→ 不走估算，交调用方回退 L1
+        }
+
+        // ── 路径②：key 末端锚定（非 1:1 分段）──
+        double total = 0;
+        for (int i = 0; i < hostText.Length; i++)
+            if (!char.IsWhiteSpace(hostText[i])) total += CharWidthUnits(hostText[i]);
+        if (total <= 0) return null;
+
+        double preA = 0, preB = 0;
+        for (int i = 0; i < charStart && i < hostText.Length; i++)
+            if (!char.IsWhiteSpace(hostText[i])) preA += CharWidthUnits(hostText[i]);
+        for (int i = 0; i < charEnd && i < hostText.Length; i++)
+            if (!char.IsWhiteSpace(hostText[i])) preB += CharWidthUnits(hostText[i]);
+
+        double inkStart = runs[0][0], inkEnd = runs[nSeg - 1][1];
+        double span = inkEnd - inkStart;
+        if (span <= 0) return null;
+
+        // key 末端（差异在 key 后）/ key 起点（差异在 key 前）的估算位置 → 覆盖它的段 k
+        double frac = diffAfterKey ? preA / total : preB / total;
+        double targetX = inkStart + frac * span;
+        int k = -1;
+        for (int i = 0; i < nSeg; i++)
+        {
+            if (targetX < runs[i][1]) { k = i; break; }
+        }
+        if (k < 0) return null;          // 估算超出墨色跨度
+
+        // 差异段数 = 差异区间内的**非空格**字符数（空格不占墨无段）。⚠ LooseRangeToTextRange
+        // 的右端取「下一个保留字符下标」，会跨过被丢弃的空格/标点 → charEnd-charStart 虚增
+        // （1522 实证：区间 [A,␣] 长 2，按 2 取段多包一段 → 框到「服」的首笔）。
+        int diffInk = 0;
+        for (int i = charStart; i < charEnd && i < hostText.Length; i++)
+            if (!char.IsWhiteSpace(hostText[i])) diffInk++;
+        if (diffInk <= 0) return null;
+
+        int lo2, hi2;
+        if (diffAfterKey) { lo2 = k + 1; hi2 = k + diffInk; }
+        else              { lo2 = k - diffInk; hi2 = k - 1; }
+        lo2 = System.Math.Max(0, lo2);
+        hi2 = System.Math.Min(nSeg - 1, hi2);
+        if (hi2 < lo2) return null;
+
+        double a0 = runs[lo2][0], a1 = runs[hi2][1];
+        if (a1 <= a0) return null;
+        return new[] { a0, hostNorm[1], a1 - a0, hostNorm[3] };
+    }
+
+    /// <summary>【2026-10-09】把 <see cref="TextNormalizer.LooseKey"/> 归一化后的字符下标区间
+    /// [looseStart, looseEnd) 换算回**原文字符**下标区间 [textStart, textEnd)。
+    /// <para>因LooseKey 会丢弃标点与空格，两套下标不一致（如 "PC-P1HVQA 服务热线…"：
+    /// LooseKey="PCP1HVQA服务热线…" 索引整体前移）。换算按「保留字符的累计个数」对齐，
+    /// 末尾夹到最后一个保留字符之后，保证覆盖差异字符本身。</para></summary>
+    private static bool LooseRangeToTextRange(string text, string looseKey, int looseStart, int looseEnd,
+                                              out int textStart, out int textEnd)
+    {
+        textStart = textEnd = -1;
+        if (looseStart < 0 || looseEnd > looseKey.Length || looseEnd <= looseStart) return false;
+
+        // 1) 逐字符建立 LooseKey 保留字符 → 原文字符下标的映射
+        var map = new List<int>(looseKey.Length);
+        for (int i = 0; i < text.Length && map.Count < looseKey.Length; i++)
+        {
+            if (IsLooseKept(text[i])) map.Add(i);
+        }
+        if (map.Count < looseKey.Length) return false;      // 与 looseKey 不一致（异常），放弃
+
+        textStart = map[looseStart];
+        // 右端：取区间末字符的下一个保留字符下标（没有则取原文字符末）
+        int lastKept = map[looseEnd - 1];
+        int nextKept = (looseEnd < map.Count) ? map[looseEnd] : text.Length;
+        // 跨过中间被丢弃的标点/空格
+        textEnd = nextKept > lastKept ? nextKept : lastKept + 1;
+        if (textEnd > text.Length) textEnd = text.Length;
+        return textEnd > textStart;
+    }
+
+    /// <summary>与 <see cref="TextNormalizer.LooseKey"/> 的保留规则保持一致：ASCII 字母数字 + CJK。</summary>
+    private static bool IsLooseKept(char ch)
+    {
+        if (char.IsAsciiLetterOrDigit(ch)) return true;
+        int cp = ch;
+        return (cp >= 0x4E00 && cp <= 0x9FFF) || (cp >= 0x3400 && cp <= 0x4DBF);
+    }
+
+    /// <summary>窄框合理性守护：非正宽 / 退化到整行 / 超半屏 → 判不可用（宁宽勿缺，保留整行框）。</summary>
+    private static bool IsSaneNarrow(double[]? box, double[] hostNorm)
+    {
+        if (box is not { Length: 4 } b) return false;
+        double w = b[2], h = b[3];
+        if (w <= 0.0005 || h <= 0 || h > 0.5) return false;
+        if (w > 0.5) return false;                       // 超半屏
+        if (w >= hostNorm[2] - 1e-9) return false;       // 退化为整行
+        if (b[0] < -1e-9 || b[0] + w > 1 + 1e-9) return false;   // 越界
+        return true;
+    }
+
+    /// <summary>【2026-10-09 型号多字母修正】取「紧邻 key 外侧的连续溢出段」，**遇到块内其它元素起点即停**。
+    /// <para>用于区分「本元素多打了字」（真差异→红）与「邻项粘连/整行粘连」（→绿）：
+    /// 例 host="PCP1HVQA服务热线4008601111NNFC"、key="PCP1HVQ" →溢出="A"（1 字符 → 判红）；
+    /// 而 key="服务热线"（触尾）时溢出="PCP1HVQA"——整段都是块内另一元素内容 → 不判红。</para>
+    /// </summary>
+    private static string AdjacentOverflow(string hostKey, string key, int at, bool startsAtBoundary,
+                                           Dictionary<string, bool> blockKeysAny, string? selfText)
+    {
+        var selfKey = TextNormalizer.LooseKey(selfText);
+        // 块内其它元素（排除本元素自身）作为「截断点」
+        var stops = blockKeysAny.Keys
+            .Where(k => k.Length > 0 && !string.Equals(k, selfKey, StringComparison.Ordinal))
+            .ToList();
+
+        if (startsAtBoundary)
+        {
+            // key 顶到 token 开头 → 溢出在右侧：向右扫描，遇到任一其它元素起点即停
+            int i = key.Length;
+            int end = i;
+            while (end < hostKey.Length)
+            {
+                if (stops.Any(s => end + s.Length <= hostKey.Length
+                                   && string.CompareOrdinal(hostKey, end, s, 0, s.Length) == 0))
+                    break;
+                end++;
+            }
+            return hostKey.Substring(i, end - i);
+        }
+        else
+        {
+            // key 顶到 token 结尾 → 溢出在左侧：向左扫描，遇到任一其它元素**终点**即停
+            int end = at;                 // 溢出的左边界
+            int i = at - 1;
+            while (i >= 0)
+            {
+                bool isStop = stops.Any(s => i - s.Length + 1 >= 0
+                                   && string.CompareOrdinal(hostKey, i - s.Length + 1, s, 0, s.Length) == 0);
+                if (isStop) { end = i + 1; break; }
+                i--;
+            }
+            return hostKey.Substring(end, at - end);
+        }
+    }
+
+    /// <summary>【2026-10-09 A方案·图标相邻文本】与 <see cref="Hit"/> 同口径判绿，但置位
+    /// <see cref="ElementVerdict.IconPrefixConsumed"/>，供 Match 把相邻 c 类图标翻绿（图标 OCR 并入相邻文本→已存在）。</summary>
+    private static ElementVerdict HitIconPrefixed(ElementVerdict ev, PhotoText p, bool lowConf, bool blockLowConf,
+                                                  double? ocrConf, IReadOnlyList<PhotoCode> codes, string reason)
+    {
+        ev.PhotoText = p.Text;
+        ev.PhotoNorm = TrimCodeOverlap(p.Norm, codes);   // 照片侧直接检出框（L2，含图标并入区域）
+        ev.MappingLevel = "L2";
+        ev.Color = Green;
+        ev.Hit = true;
+        ev.IconPrefixConsumed = true;
+        ev.Reason = lowConf
+            ? (blockLowConf
+                ? $"块级低置信命中（仍判绿）：{reason}"
+                : $"元素 OCR 低置信命中（conf={ocrConf:0.00}，仍判绿）：{reason}")
+            : reason;
+        return ev;
+    }
+
     private static double[]? ToDouble(double?[]? a)
     {
         if (a is null || a.Length < 4) return null;
@@ -650,6 +1105,52 @@ public static class BlockTextMatcher
             (prev, cur) = (cur, prev);
         }
         return prev[b.Length];
+    }
+
+    /// <summary>【2026-10-09 A方案·图标相邻文本】计算块内「文本元素 ↔ 相邻 icon 元素」映射（文本元素下标 → icon 元素下标）。
+    /// 仅当文本与 icon 在图纸侧竖直重叠且水平相邻（图标在左/右边界、间距小、框不重合）时认定相邻。
+    /// 此判定是规则 2.5「照片 OCR 将图标并入相邻文本」的精度护栏——无相邻 icon 的文本一律不触发前缀剥离，对其它图纸零泛化风险。</summary>
+    private static Dictionary<int, int> ComputeIconAdjacency(V2Store.LogicalBlockView b)
+    {
+        var map = new Dictionary<int, int>();
+        var icons = new List<(int idx, double[] n)>();
+        for (int i = 0; i < b.Elements.Count; i++)
+        {
+            var e = b.Elements[i];
+            if (e.Kind == "icon" && ToDouble(e.Norm) is { Length: 4 } n) icons.Add((i, n));
+        }
+        if (icons.Count == 0) return map;
+        for (int i = 0; i < b.Elements.Count; i++)
+        {
+            var e = b.Elements[i];
+            if (e.Kind == "icon") continue;
+            if (!e.Participate) continue;                     // 仅参与文本（a/b/e）与 icon 相邻才有意义
+            if (ToDouble(e.Norm) is not { Length: 4 } tn) continue;
+            foreach (var (iidx, inn) in icons)
+            {
+                if (BoxesHorizontallyAdjacent(inn, tn))
+                {
+                    map[i] = iidx;
+                    break;
+                }
+            }
+        }
+        return map;
+    }
+
+    /// <summary>两框是否「竖直重叠 + 水平相邻（左/右边界、间距小、非重合）」——图标相邻文本的几何护栏。</summary>
+    private static bool BoxesHorizontallyAdjacent(double[] a, double[] b)
+    {
+        double ay0 = a[1], ay1 = a[1] + a[3], by0 = b[1], by1 = b[1] + b[3];
+        double oy = Math.Max(0, Math.Min(ay1, by1) - Math.Max(ay0, by0));
+        double oh = oy / Math.Max(1e-9, Math.Min(ay1 - ay0, by1 - by0));
+        if (oh < 0.4) return false;                          // 竖直不重叠 → 非相邻
+        double ax0 = a[0], ax1 = a[0] + a[2], bx0 = b[0], bx1 = b[0] + b[2];
+        double gap = bx0 >= ax1 ? bx0 - ax1 : (ax0 >= bx1 ? ax0 - bx1 : 0);
+        if (gap > 0.05) return false;                       // 水平间距过大 → 非相邻
+        double ox = Math.Max(0, Math.Min(ax1, bx1) - Math.Max(ax0, bx0));
+        if (ox > Math.Min(a[2], b[2]) * 0.8) return false;  // 框几乎重合 → 非相邻（应是同一元素）
+        return true;
     }
 
     // ================= 坐标映射加强 + 多出降噪（2026-09-30） =================
@@ -685,6 +1186,16 @@ public static class BlockTextMatcher
         public double[] Apply(double[] p) => new[] { A0 + A1 * p[0] + A2 * p[1], B0 + B1 * p[0] + B2 * p[1] };
         public double ScaleX => Math.Sqrt(A1 * A1 + B1 * B1);
         public double ScaleY => Math.Sqrt(A2 * A2 + B2 * B2);
+    }
+
+    /// <summary>中位数（不修改入参；偶数个取中间两数均值）。空集返回 0。</summary>
+    private static double Median(double[] xs)
+    {
+        if (xs.Length == 0) return 0.0;
+        var a = (double[])xs.Clone();
+        Array.Sort(a);
+        int n = a.Length;
+        return n % 2 == 1 ? a[n / 2] : (a[n / 2 - 1] + a[n / 2]) / 2.0;
     }
 
     /// <summary>最小二乘拟合仿射（基 [1,u,v]；≥3 点）。奇异/点数不足返回 null。</summary>
@@ -781,9 +1292,26 @@ public static class BlockTextMatcher
         }
         else
         {
-            // 残差校验：锚点自身映射误差过大 → 先剔除最差锚点重拟合一次（≥4 对时），
+            // 残差校验：锚点自身映射误差过大 → 稳健剔残差后重拟合（≥4 对时），
             // 仍超阈值才放弃落点（宁缺勿错）。2026-10-01：单个坏锚点（如照片 OCR 把 QR
             // 图案并入文本行的偏移框）会带偏仿射 → 红框偏移/只盖一半的根因之一。
+            //
+            // 【2026-10-13 升级为 RANSAC 稳健拟合】原实现只做「剔一个最差锚点」的单次
+            //   非稳健尝试，实测对记录 1758 只把落点误差改善 16~20px；而同一批锚点用
+            //   「中位数 + 2×MAD 迭代剔残差」可把误差从 91/111px 降到 52/64px（降 43%）。
+            //   根因是坏锚点往往不止一个（照片 OCR 整行粘连会把多个元素中心一起带偏），
+            //   单次只剔一个、且「剔后残差仍 >10% 就整体放弃」，反而多数情况直接放弃落点。
+            //   单应矩阵（DLT）方向已实测否决：9 锚点同平面块内投影退化，误差发散到
+            //   2000+px（比现状差 20 倍），详见 .workbuddy/memory/2026-10-13.md。
+            //   RANSAC 参数（按锚点坐标已归一化到 [0,1]，故残差同样是归一化欧氏距离）：
+            //     - MAD 倍数 2.0：正态下 ±2σ 覆盖 ~95%，既能剔掉离群锚点又不误伤正常锚点；
+            //     - 最多迭代 8 轮 / 至少保留 MinRobustPts=3 个锚点（仿射 6 参数，
+            //       少于 3 点无法求解，继续剔只会让模型更不可信 → 此时停止并接受当前拟合）；
+            //     - 仅当「剔后残差严格变小」才接受本次剔除，避免越剔越差。
+            const double MadK = 2.0;
+            const int MaxRounds = 8;
+            const int MinRobustPts = 3;
+
             double MeanErr(Affine2 f, List<(double[] src, double[] dst)> ps)
             {
                 double e = 0;
@@ -794,26 +1322,43 @@ public static class BlockTextMatcher
                 }
                 return e / Math.Max(ps.Count, 1);
             }
-            double err = MeanErr(aff, pts);
-            if (err > 0.10 && pts.Count >= 4)
+
+            var work = new List<(double[] src, double[] dst)>(pts);
+            for (int round = 0; round < MaxRounds && work.Count >= MinRobustPts + 1; round++)
             {
-                int worst = 0; double worstE = -1;
-                for (int i = 0; i < pts.Count; i++)
+                // 每个锚点在当前模型下的残差
+                var errs = new double[work.Count];
+                for (int i = 0; i < work.Count; i++)
                 {
-                    var q = aff.Apply(pts[i].src);
-                    double e = Math.Sqrt((q[0] - pts[i].dst[0]) * (q[0] - pts[i].dst[0])
-                                       + (q[1] - pts[i].dst[1]) * (q[1] - pts[i].dst[1]));
-                    if (e > worstE) { worstE = e; worst = i; }
+                    var q = aff.Apply(work[i].src);
+                    errs[i] = Math.Sqrt((q[0] - work[i].dst[0]) * (q[0] - work[i].dst[0])
+                                       + (q[1] - work[i].dst[1]) * (q[1] - work[i].dst[1]));
                 }
-                var pts2 = new List<(double[] src, double[] dst)>();
-                for (int i = 0; i < pts.Count; i++) if (i != worst) pts2.Add(pts[i]);
-                var aff2 = FitAffine(pts2);
-                if (aff2 is not null && MeanErr(aff2, pts2) <= 0.10)
-                {
-                    aff = aff2;
-                    err = MeanErr(aff2, pts2);
-                }
+                var med = Median(errs);
+                var mad = Median(errs.Select(e => Math.Abs(e - med)).ToArray());
+                // MAD=0 表示残差高度集中（如全部完美重合），此时没有离群点可剔
+                if (mad <= 1e-9) break;
+                double cut = med + MadK * mad;
+
+                var inliers = new List<(double[] src, double[] dst)>();
+                var outliers = new List<(double[] src, double[] dst)>();
+                for (int i = 0; i < work.Count; i++)
+                    (errs[i] <= cut ? inliers : outliers).Add(work[i]);
+                if (outliers.Count == 0) break;                       // 无离群点 → 收敛
+                if (inliers.Count < MinRobustPts) break;              // 剔完不足 3 点 → 停
+
+                var affIn = FitAffine(inliers);
+                if (affIn is null) break;
+                double eIn = MeanErr(affIn, inliers);
+                double eOld = MeanErr(aff, work);
+                // 只接受让整体拟合变好的剔除（inliers 均值误差必须低于原模型误差）
+                if (eIn >= eOld) break;
+
+                aff = affIn;
+                work = inliers;
             }
+
+            double err = MeanErr(aff, work);
             if (err > 0.10) return;   // 归一化残差 >10% → 放弃落点（宁缺勿错）
         }
 

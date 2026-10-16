@@ -1,4 +1,4 @@
-using System.Text.Json;
+﻿using System.Text.Json;
 using System.Text.Json.Nodes;
 using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.Configuration;
@@ -1354,6 +1354,23 @@ FROM v2_compare_records WHERE id=$id";
             else verdicts = node ?? (object)new JsonArray();
         }
         catch { verdicts = new List<object>(); }
+
+        // ② 2026-10-09历史记录查看器画框所需：从已落库的 response_json 里回吐 blockMatch + photoUrl。
+        //   纯读取扩展（不改判定、不改缓存键）；旧记录 response_json 无 blockMatch 时为null，
+        //   前端据此退回静态原图（581/1443 条含 blockMatch）。
+        object? blockMatch = null;
+        string? photoUrl = null;
+        try
+        {
+            var node = JsonNode.Parse(rd.IsDBNull(14) ? "{}" : rd.GetString(14));
+            if (node is JsonObject ro)
+            {
+                blockMatch = ro["blockMatch"]?.DeepClone();
+                photoUrl = ro["photoUrl"]?.GetValue<string>();
+            }
+        }
+        catch { /* 旧记录无快照：留null，前端退回静态原图 */ }
+
         return new
         {
             id = rd.GetInt64(0),
@@ -1369,6 +1386,8 @@ FROM v2_compare_records WHERE id=$id";
             counts = MergeBlockMatchCounts((Dictionary<string, int>)JsonDict(rd.GetString(10)), rd.IsDBNull(14) ? null : rd.GetString(14)),
             qualityReasons = JsonArr(rd.GetString(11)),
             verdicts,
+            blockMatch,
+            photoUrl,
             humanApplied = reviews.Count > 0,
             createdAt = rd.GetString(13)
         };
@@ -1497,6 +1516,23 @@ FROM v2_drawing_marks WHERE profile_id=$id ORDER BY id";
             using var rd = cmd.ExecuteReader();
             if (rd.Read()) return (rd.GetInt64(0), rd.GetString(1), rd.GetString(2));
         }
+        return null;
+    }
+
+    /// <summary>
+    /// 按 drawing_key「精确」查最新档案（不做 LIKE 前缀兜底），返回 id/key/pdf 路径/sha。
+    /// <para>同名（去重/覆盖）判定必须用本方法：FindLatestProfile 的第二段
+    /// LIKE 'key%' 兜底会把「A-1」误判成「A」的重复，导致误报同名。</para>
+    /// </summary>
+    public (long Id, string DrawingKey, string PdfPath, string Sha256)? FindExactProfile(string drawingKey)
+    {
+        if (string.IsNullOrWhiteSpace(drawingKey)) return null;
+        using var c = Open();
+        using var cmd = c.CreateCommand();
+        cmd.CommandText = "SELECT id, drawing_key, pdf_path, pdf_sha256 FROM v2_drawing_profiles WHERE drawing_key=$k ORDER BY id DESC LIMIT 1";
+        cmd.Parameters.AddWithValue("$k", drawingKey);
+        using var rd = cmd.ExecuteReader();
+        if (rd.Read()) return (rd.GetInt64(0), rd.GetString(1), rd.GetString(2), rd.GetString(3));
         return null;
     }
 
@@ -1940,8 +1976,25 @@ FROM v2_compare_records WHERE session_id=$sid ORDER BY id";
         catch { return new Dictionary<string, int>(); }
     }
 
-    /// <summary>决策层版本：随契约/规则变更递增，用于判断历史 profile 是否需要重算。</summary>
-    public const string DecisionVersion = "m2.3-optimized";
+    /// <summary>决策层版本：随契约/规则变更递增，用于判断历史 profile 是否需要重算。
+    /// <para>m2.4-iconprefix：BlockTextMatcher 新增「规则 2.5 图标相邻文本」——照片 OCR 将相邻图标并入
+    /// 短文本首/尾字符时（NNFC → NFC）判绿并把前缀归因图标存在性。仅当块内声明相邻 icon 时生效。</para>
+    /// <para>m2.5-charruns：<b>字符级定位改用真实像素字界</b>——observe 侧对每行文本做列投影输出
+    /// ink_runs（墨色段归一化 x），BlockTextMatcher.NarrowToCharDiff 优先按墨色段夹取差异区间，
+    /// 无 ink_runs 时才回退字符宽度加权估算。<b>判定语义不变</b>（同一批元素红/绿），
+    /// 仅 photoNorm 坐标精度提升（实测原估算偏 ±1 字符，会把红框挪到吻合内容上）。
+    /// m2.6（2026-10-10）：NarrowByInkRuns 双路径重写——① 段数==非空格字符数（1:1 分段）
+    /// 直接按字符下标取段；② 其余 key 末端锚定。治本记录 1564 红框偏 1 字符（框在 Q 漏 A）：
+    /// 原单一公式「宽度比例×段数」把宽度分数当段数分数，段宽不均时系统性偏移。</para>
+    /// <para><b>m2.8-mapransac（2026-10-13）</b>：MapMissingElements 的锚点拟合由「单次剔一个最差锚点」
+    /// 升级为 <b>RANSAC 稳健拟合</b>（中位数 + 2×MAD 迭代剔残差至收敛，最少保留 3 锚点）。
+    /// 根因是坏锚点往往不止一个（照片 OCR 整行粘连会把多个元素中心一起带偏），单次剔一个
+    /// 且「剔后残差仍 &gt;10% 就整体放弃」→ 多数情况直接放弃落点。
+    /// 实测（记录 1758，9 锚点）落点误差 91/111px → <b>52/64px（降 43%）</b>，剔 5 留 4、末残差 0.0007。
+    /// <b>四色结论完全不变</b>——本方法只写缺标红元素的 PhotoNorm（画框坐标），
+    /// 不参与颜色/命中判定；bump 版本号是因为 M1 缓存命中会直接回放旧 ResponseJson，
+    /// 不 bump 则重比拿不到新落点。</para></summary>
+    public const string DecisionVersion = "m2.8-mapransac";
 
     // ---------------- 逻辑图块仓储（P2 · 方案 §4） ----------------
 

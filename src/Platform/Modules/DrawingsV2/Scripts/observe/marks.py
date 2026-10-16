@@ -256,13 +256,20 @@ def detect(bgr: np.ndarray) -> tuple:
     raw, ok = _with_pyzbar(bgr)
     detector, degraded = "pyzbar", False
 
+    # 【2026-10-09 修正·降级链断链 bug】原判定`elif not ok or not ok_zx` 问的是
+    # 「检测器**不可用**」，而非「前两级**都没检出**」。当 pyzbar / zxing-cpp 都正常可用
+    # 但集体漏检时（实测记录 1457：铭牌末端小 QR 印刷偏淡，pyzbar=0 且 zxing=0），
+    # 该条件为 False → **cv2-qr 与轮廓兜底被整段跳过**，直接返回空codes，
+    # 上层据此判「照片侧未检出任何码→ 黄」，而照片里码明明存在（假黄）。
+    # 正确语义：只要「前两级都没检出」就继续往下走兜底；「是否降级」由是否真的
+    # 落到轮廓法决定，不因检测器可用而跳过兜底。
     if not ok or not raw:
         # pyzbar 不可用或检出 0 个 → 尝试 zxing-cpp
         raw_zx, ok_zx = _with_zxing_cpp(bgr)
         if ok_zx and raw_zx:
             raw, detector, degraded = raw_zx, "zxing-cpp", False
-        elif not ok or not ok_zx:
-            # pyzbar 和 zxing-cpp 都不可用或都检出 0 → 尝试 cv2 QR
+        else:
+            # zxing-cpp 未检出（无论其是否可用）→ 尝试 cv2 QR
             raw2, ok2 = _with_cv2_qr(bgr)
             if ok2 and raw2:
                 raw, detector, degraded = raw2, "cv2-qr", False

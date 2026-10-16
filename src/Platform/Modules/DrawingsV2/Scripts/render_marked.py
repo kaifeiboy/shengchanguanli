@@ -42,14 +42,29 @@ SKIP_KINDS = ("qr", "icon", "photo_extra_code")
 
 
 def _collect_items(response):
-    bm = response.get("blockMatch") if isinstance(response, dict) else None
-    if not isinstance(bm, dict) or not bm.get("enabled") or not bm.get("top"):
-        return []
-    items = []
-    top = bm.get("top") or {}
-    items.extend(top.get("elements") or [])
-    items.extend(bm.get("extra") or [])
-    return items
+  bm = response.get("blockMatch") if isinstance(response, dict) else None
+  if not isinstance(bm, dict) or not bm.get("enabled") or not bm.get("top"):
+    return []
+  items = []
+  top = bm.get("top") or {}
+  items.extend(top.get("elements") or [])
+  items.extend(bm.get("extra") or [])
+  # 【2026-10-09 嵌套框绘制顺序】按框面积降序：大框先画、小框后画。
+  # 根因（记录 1516 实证）：字符级收窄后的红框是「整行绿框」的子框——两者 photoNorm
+  # 同 y、同 h、左边界 x 相同，仅宽度不同（红 0.1872 vs 绿 0.7019）。按原序绘制时红元素在先、
+  # 绿元素在后，绿框后画把红框的上/下/左三条边整条覆盖 → 视觉上红框只剩一条线。
+  # Python 的 sort 稳定，同面积元素保持原序。与前端两处画框函数口径一致。
+  def _area(e):
+    pn = e.get("photoNorm") if isinstance(e, dict) else None
+    if not isinstance(pn, (list, tuple)) or len(pn) < 4:
+      return -1.0
+    try:
+      return float(pn[2]) * float(pn[3])
+    except (TypeError, ValueError):
+      return -1.0
+
+  items.sort(key=_area, reverse=True)
+  return items
 
 
 def render(photo_path, response_path, out_path, max_side):

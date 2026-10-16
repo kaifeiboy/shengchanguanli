@@ -232,6 +232,11 @@ def observe_image(bgr, source_name: str = "", sha256: str = "", do_warp: bool = 
         texts = _unrotate_regions(texts, resized.shape[:2], proc.shape[:2], deskew_deg)
         codes = _unrotate_regions(codes, resized.shape[:2], proc.shape[:2], deskew_deg)
 
+    # 【2026-10-09 字符级定位】提取每个文本行的真实墨色段边界（列投影），供下游把「文本差异」
+    # 精确框到字符级。**必须在 deskew 逆变换之后**做：此时 texts 坐标已回到未旋转图（resized），
+    # 与 norm_bbox 同坐标系；段边界以 resized 像素 x 给出，最终由 C# 归一化。
+    T.attach_ink_runs(texts, resized)
+
     # 【文档 §5 / §6】OCR 是「能否比对」的前置判断依据：
     # 能正常取出内容就不以清晰度为由拒绝，质量类理由降级为提示。
     Q.apply_ocr_evidence(quality, [t.to_dict() for t in texts], [c.to_dict() for c in codes])

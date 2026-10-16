@@ -180,26 +180,52 @@ public class DrawingsV2Module : IModule
             }));
 
         // M7（库管理）导入图纸：multipart 上传（单/批量，同名 file），逐张落盘→剖析登记→入队抽取
+        // 名称重复（2026-10-07）：表单字段 dup=prompt|dedupe|overwrite + decisions（JSON: fileName→动作）。
+        //   prompt（默认）= 不动数据，逐条回报 status=duplicate 交前端弹人工复核；
+        //   dedupe=丢弃新图旧图不变；overwrite=覆盖同名旧图并重走完整新增流程。
+        //   decisions 形如 {"a.pdf":"overwrite","b.pdf":"dedupe"}，按上传文件名逐条生效。
         g.MapPost("/profiles/import", async (HttpContext ctx, V2Service s, CancellationToken ct) =>
         {
             if (!ctx.Request.HasFormContentType)
                 return Results.BadRequest(new { error = "请使用 multipart/form-data 上传图纸", code = "bad_request" });
             var files = ctx.Request.Form.Files;
             var model = ctx.Request.Form["model"].ToString();
+            var globalDup = ParseDupAction(ctx.Request.Form["dup"].ToString());
+            var decisions = ParseDecisions(ctx.Request.Form["decisions"].ToString());
             var results = new List<object>();
             foreach (var f in files)
             {
-                if (f is null || f.Length == 0) { results.Add(new { profileId = (long?)null, fileName = f?.FileName, drawingKey = (string?)null, error = "空文件" }); continue; }
+                if (f is null || f.Length == 0) { results.Add(new { profileId = (long?)null, fileName = f?.FileName, drawingKey = (string?)null, error = "空文件", status = "error" }); continue; }
+                var dup = decisions is not null && decisions.TryGetValue(f.FileName, out var one) ? one : globalDup;
                 using var ms = f.OpenReadStream();
                 results.Add(await s.ImportOneAsync(ms, f.FileName,
-                    string.IsNullOrWhiteSpace(model) ? null : model, ct));
+                    string.IsNullOrWhiteSpace(model) ? null : model, dup, ct));
             }
-            return Results.Ok(new { count = results.Count(r => r is V2Service.ImportResult ir && ir.Error is null), results });
+            return Results.Ok(new
+            {
+                count = results.Count(r => r is V2Service.ImportResult ir && ir.Error is null),
+                needReview = results.Count(r => r is V2Service.ImportResult d && d.Status == "duplicate"),
+                results,
+            });
         });
 
-        // M7（库管理）扫描图纸根目录，自动登记并抽取库缺的 PDF
-        g.MapPost("/profiles/sync", async (V2Service s, CancellationToken ct) =>
-            await Safe(async () => Results.Ok(await s.SyncFolderAsync(ct))));
+        // M7（库管理）扫描图纸根目录：名称不重复的正常新增；同名逐条列入 duplicates 交人工复核
+        // （2026-10-07）。复核后带 decisions（JSON: drawingKey→dedupe|overwrite）再次调用即执行。
+        g.MapPost("/profiles/sync", async (HttpContext ctx, V2Service s, CancellationToken ct) =>
+            await Safe(async () =>
+            {
+                Dictionary<string, V2Service.DupAction>? decisions = null;
+                if (ctx.Request.HasJsonContentType() && ctx.Request.ContentLength is > 0)
+                {
+                    try
+                    {
+                        var body = await ctx.Request.ReadFromJsonAsync<JsonElement>(ct);
+                        decisions = ParseDecisionsJson(body);
+                    }
+                    catch (JsonException) { decisions = null; }   // body 非 JSON：按「无人工决定」处理，不处置同名项
+                }
+                return Results.Ok(await s.SyncFolderAsync(ct, decisions));
+            }));
 
         // M7（库管理）查询档案逻辑块抽取状态
         g.MapGet("/profiles/{id:long}/blocks/status", (long id, V2Service s) => Safe(() =>
@@ -406,6 +432,43 @@ public class DrawingsV2Module : IModule
                 return Results.BadRequest(new { error = ex.Message, code = "render_failed" });
             }
         });
+    }
+
+    /// <summary>解析人工处置动作：prompt（默认）/ dedupe / overwrite。</summary>
+    private static V2Service.DupAction ParseDupAction(string? raw) => (raw ?? "").Trim().ToLowerInvariant() switch
+    {
+        "dedupe" or "skip" or "discard" => V2Service.DupAction.Dedupe,
+        "overwrite" or "replace" => V2Service.DupAction.Overwrite,
+        _ => V2Service.DupAction.Prompt,
+    };
+
+    /// <summary>解析 decisions 表（JSON 字符串）：{ fileName 或 drawingKey : "dedupe"|"overwrite" }。解析失败返回 null（不处置）。</summary>
+    private static Dictionary<string, V2Service.DupAction>? ParseDecisions(string? json)
+    {
+        if (string.IsNullOrWhiteSpace(json)) return null;
+        try { return ParseDecisionsJson(JsonDocument.Parse(json).RootElement.Clone()); }
+        catch { return null; }
+    }
+
+    /// <summary>
+    /// 同上，但直接吃 JsonElement（POST /profiles/sync 的 JSON body）。
+    /// <para>兼容两种形态：① {"decisions":{"图纸A":"dedupe"}}（H5 实际发送，带外层包裹）；
+    /// ② {"图纸A":"dedupe"}（直接就是映射表）。</para>
+    /// </summary>
+    private static Dictionary<string, V2Service.DupAction>? ParseDecisionsJson(JsonElement? el)
+    {
+        if (el is null || el.Value.ValueKind != JsonValueKind.Object) return null;
+        var root = el.Value;
+        // 形态①：外层有 decisions 且为对象 → 下钻一层
+        if (root.TryGetProperty("decisions", out var inner) && inner.ValueKind == JsonValueKind.Object)
+            root = inner;
+        var map = new Dictionary<string, V2Service.DupAction>(StringComparer.OrdinalIgnoreCase);
+        foreach (var p in root.EnumerateObject())
+        {
+            if (p.Value.ValueKind != JsonValueKind.String && p.Value.ValueKind != JsonValueKind.Undefined) continue;
+            map[p.Name] = ParseDupAction(p.Value.ValueKind == JsonValueKind.String ? p.Value.GetString() : null);
+        }
+        return map.Count == 0 ? null : map;
     }
 
     private static string? ReadString(JsonElement el, string name)

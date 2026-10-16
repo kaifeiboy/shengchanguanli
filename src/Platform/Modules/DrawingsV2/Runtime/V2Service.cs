@@ -1,6 +1,7 @@
-using System.Collections.Concurrent;
+﻿using System.Collections.Concurrent;
 using System.IO;
 using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Threading;
@@ -43,6 +44,12 @@ public sealed class V2Service
     private readonly bool _photoCache;
     // M2（#35）对象级确认记忆：把「上次人工结论」随本次结果一起返回（只读回显，不改判定）。
     private readonly bool _objectMemory;
+
+    // B1（2026-10-13）observe 结果按 photo_sha256 落盘缓存。默认开启，
+    // 可用 DrawingsV2:ObserveCache=false 关闭（怀疑缓存掩盖 OCR 问题时用）。
+    private readonly bool _observeCache;
+    /// <summary>observe 结果缓存目录（{sha256}.json）。</summary>
+    public string ObserveCacheDir { get; }
 
     // A（#37）图纸侧清单净化（排除屏显/页脚/二维码格式说明污染），默认开。
     private readonly bool _excludePollution;
@@ -94,6 +101,20 @@ public sealed class V2Service
             : Path.Combine(Path.GetDirectoryName(_store.DbPath) ?? ".", "drawingsv2_photos");
         try { Directory.CreateDirectory(PhotoDir); } catch { }
 
+        // B1（2026-10-13）observe 结果按 photo_sha256 落盘缓存，默认开启（配置 DrawingsV2:ObserveCache=false 关闭）。
+        // 见 ObserveCachedAsync 的注释：主要收益是「DecisionVersion bump 后全库重比」这一场景。
+        var oc = config["DrawingsV2:ObserveCache"];
+        _observeCache = !string.Equals(oc, "false", StringComparison.OrdinalIgnoreCase)
+                        && !string.Equals(oc, "0", StringComparison.OrdinalIgnoreCase);
+        ObserveCacheDir = config["DrawingsV2:ObserveCacheDir"] is { Length: > 0 } ocd
+            ? ocd!
+            : Path.Combine(Path.GetDirectoryName(_store.DbPath) ?? ".", "drawingsv2_observe_cache");
+        if (_observeCache)
+        {
+            try { Directory.CreateDirectory(ObserveCacheDir); }
+            catch (Exception e) { _logger.LogWarning("observe 缓存目录不可用，本次关闭缓存：{Msg}", e.Message); _observeCache = false; }
+        }
+
         // M7（库管理）图纸根目录：新增图纸落盘到 Files:Root/drawings/，与 ResolvePdf 解析约定一致。
         _filesRoot = config["Files:Root"] ?? @"E:\生产打标效果图";
         try { if (!Directory.Exists(_filesRoot)) Directory.CreateDirectory(_filesRoot); } catch { }
@@ -104,6 +125,73 @@ public sealed class V2Service
         using var fs = File.OpenRead(path);
         return Convert.ToHexString(SHA256.HashData(fs)).ToLowerInvariant();
     }
+
+    /// <summary>
+    /// B1（2026-10-13）带磁盘缓存的 observe 调用。
+    ///
+    /// <para><b>为什么需要这一层（实测依据）</b>：M1 记录级缓存的键含 <c>DecisionVersion</c>，
+    /// 而**改判定规则必然要 bump DecisionVersion** → M1 全库失效 → 1770 条记录全部重跑 Python 感知，
+    /// 但**照片像素没变**。实测 distinct(sha,profile) 仅 409 / 1770 条记录，
+    /// 重复 1361 条（76.9%），同一 (sha,profile) 最多重算 **67 次**。
+    /// observe 输出只由照片决定（<c>observe_image(bgr, name, sha)</c>），与判定规则无关，
+    /// 故可安全缓存。全库重比一次可省 409 × observe p50(7168ms) ≈ **49 分钟**。</para>
+    ///
+    /// <para><b>缓存键</b>：<c>{sha256}__v{ObserveCacheEpoch}.json</c>。
+    /// ⚠ <see cref="ObserveCacheEpoch"/> 必须在**改动 observe 侧**（OCR 参数 / 流水线 / 识别逻辑）时手动 +1，
+    /// 否则改了识别逻辑仍会回放旧结果 → 漏检无法纠正。改判定规则（DecisionVersion）**不需要**动它。</para>
+    ///
+    /// <para><b>安全取向</b>：任何异常（目录不可写 / 文件损坏 / 反序列化失败）都静默回落到真实调用，
+    /// 缓存永不成为单点故障。写盘用「临时文件 + 原子替换」，避免并发读到半截 JSON。</para>
+    /// </summary>
+    private async Task<string> ObserveCachedAsync(string photoPhys, string photoSha, CancellationToken ct)
+    {
+        if (!_observeCache || string.IsNullOrWhiteSpace(photoSha))
+            return await _py.ObserveAsync(photoPhys, ct);
+
+        var path = Path.Combine(ObserveCacheDir, $"{photoSha}__v{ObserveCacheEpoch}.json");
+        try
+        {
+            if (File.Exists(path))
+            {
+                var cached = await File.ReadAllTextAsync(path, ct);
+                if (!string.IsNullOrWhiteSpace(cached))
+                {
+                    // 轻量校验：必须是完整 JSON 且 schema 非空，避免回放半截/损坏文件
+                    using var probe = JsonDocument.Parse(cached);
+                    if (probe.RootElement.TryGetProperty("schema", out _))
+                        return cached;
+                }
+            }
+        }
+        catch (Exception e)
+        {
+            _logger.LogDebug("observe 缓存读取失败（回落到实算）：{Msg}", e.Message);
+        }
+
+        var json = await _py.ObserveAsync(photoPhys, ct);
+
+        try
+        {
+            Directory.CreateDirectory(ObserveCacheDir);
+            // 原子写：同目录临时文件 → File.Move(overwrite) 保证并发下不出现半截文件
+            var tmp = path + "." + Environment.CurrentManagedThreadId.ToString("x") + ".tmp";
+            await File.WriteAllTextAsync(tmp, json, ct);
+            File.Move(tmp, path, overwrite: true);
+        }
+        catch (Exception e)
+        {
+            _logger.LogDebug("observe 缓存写入失败（不影响本次结果）：{Msg}", e.Message);
+            try { if (File.Exists(path + "." + Environment.CurrentManagedThreadId.ToString("x") + ".tmp")) File.Delete(path + "." + Environment.CurrentManagedThreadId.ToString("x") + ".tmp"); } catch { }
+        }
+
+        return json;
+    }
+
+    /// <summary>
+    /// observe 结果缓存纪元。**仅在改动 observe 侧**（OCR 参数 / 流水线 / 识别逻辑）时手动 +1。
+    /// 改判定规则（DecisionVersion）不需要动 —— 那种情况照片像素没变，observe 结果本就该复用。
+    /// </summary>
+    public const int ObserveCacheEpoch = 1;
 
     /// <summary>健康检查：Python 解释器 / 脚本定位 / 感知层自检。</summary>
     public async Task<object> Health()
@@ -134,10 +222,23 @@ public sealed class V2Service
     public object Meta()
     {
         var c = _store.Counts();
+        int observeCached = 0;
+        if (_observeCache && Directory.Exists(ObserveCacheDir))
+        {
+            try { observeCached = Directory.GetFiles(ObserveCacheDir, "*.json").Length; } catch { }
+        }
         return new
         {
             dbPath = _store.DbPath,
             decisionVersion = V2Store.DecisionVersion,
+            // B1：observe 磁盘缓存状态（排查「改了 OCR 参数但结果没变」时先看这里）
+            observeCache = new
+            {
+                enabled = _observeCache,
+                epoch = ObserveCacheEpoch,
+                dir = ObserveCacheDir,
+                cachedFiles = observeCached,
+            },
             counts = c,
             rules = _store.RuleCounts()
         };
@@ -239,37 +340,125 @@ public sealed class V2Service
     // 故「登记」后必须主动触发抽取，不能只靠首次比对懒触发。
     // ─────────────────────────────────────────────────────────────
 
-    public record ImportResult(long? ProfileId, string FileName, string? DrawingKey, string? Error);
+    /// <summary>同名图纸的人工处置动作（2026-10-07 新增）。</summary>
+    public enum DupAction
+    {
+        /// <summary>未指定：不动任何数据，交由前端逐条弹人工复核。</summary>
+        Prompt,
+        /// <summary>去重：丢弃新图纸，旧图纸与其档案保持不变。</summary>
+        Dedupe,
+        /// <summary>覆盖：用新图纸替换同名旧图纸，并重走完整的新图纸流程（重解析 + 重新抽逻辑图块）。</summary>
+        Overwrite,
+    }
 
-    /// <summary>导入单张图纸：落盘 → AnalyzeAsync 登记（status=draft）→ 入队抽取逻辑块。</summary>
-    public async Task<ImportResult> ImportOneAsync(Stream stream, string fileName, string? model, CancellationToken ct)
+    /// <param name="Status">
+    /// added=正常新增 / duplicate=同名待人工复核（未落盘未入库）/ deduplicated=已去重（丢弃新图）/
+    /// replaced=已覆盖旧图并重建档案 / error=失败。
+    /// </param>
+    public record ImportResult(long? ProfileId, string FileName, string? DrawingKey, string? Error,
+                               string Status = "added", long? DuplicateOfProfileId = null);
+
+    /// <summary>
+    /// 同名判定：图纸名（去扩展名）是否与「库中档案」或「磁盘同名文件」重复。
+    /// 两者任一命中即视为名称重复，交人工选择去重/覆盖。
+    /// </summary>
+    private (bool Duplicate, long? ProfileId) DetectDuplicate(string drawingKey, string safeName)
+    {
+        var exact = _store.FindExactProfile(drawingKey);      // 精确匹配，不用 LIKE 前缀兜底
+        if (exact is not null) return (true, exact.Value.Id);
+        if (File.Exists(Path.Combine(_filesRoot, safeName)))
+            return (true, _store.FindLatestProfile(drawingKey)?.Id);
+        return (false, null);
+    }
+
+    /// <summary>
+    /// 导入单张图纸：落盘 → AnalyzeAsync 登记（status=draft）→ 入队抽取逻辑块。
+    /// <para>名称重复时按 <paramref name="dup"/> 处置：
+    /// Prompt=不动数据仅回报 duplicate；Dedupe=丢弃新图；Overwrite=覆盖同名旧文件并重走完整流程。
+    /// 覆盖时**不删除**旧档案行——v2_compare_records 对 profile 是 ON DELETE CASCADE，
+    /// 删档案会连带删除比对历史；故覆盖=新内容新 sha 落新档案行（FindLatestProfile 按 id 倒序取新行生效）。</para>
+    /// </summary>
+    public async Task<ImportResult> ImportOneAsync(Stream stream, string fileName, string? model,
+                                                    DupAction dup = DupAction.Prompt, CancellationToken ct = default)
     {
         try
         {
-            var staged = StageDrawing(stream, fileName);
+            var safe = SanitizeFileName(fileName);
+            var intendedKey = Path.GetFileNameWithoutExtension(safe);
+            var (isDup, dupPid) = DetectDuplicate(intendedKey, safe);
+
+            if (isDup)
+            {
+                if (dup == DupAction.Dedupe)
+                    return new ImportResult(dupPid, safe, intendedKey, null, "deduplicated", dupPid);
+                if (dup == DupAction.Prompt)
+                    return new ImportResult(dupPid, safe, intendedKey, null, "duplicate", dupPid);
+                // Overwrite：继续走下面的落盘+解析+抽块全流程
+            }
+
+            var staged = StageDrawing(stream, fileName, allowOverwrite: isDup);
             await AnalyzeAsync(staged.drawingKey, ct);
             var found = _store.FindLatestProfile(staged.drawingKey)
                         ?? throw new V2Exception($"剖析后未找到档案：{staged.drawingKey}");
             _store.SetBlockStatus(found.Id, "pending", null);
             EnqueueBlockExtraction(found.Id);
-            return new ImportResult(found.Id, staged.safeName, staged.drawingKey, null);
+            return new ImportResult(found.Id, staged.safeName, staged.drawingKey, null,
+                                    isDup ? "replaced" : "added", dupPid);
         }
         catch (Exception e)
         {
-            return new ImportResult(null, fileName, null, e.Message);
+            return new ImportResult(null, fileName, null, e.Message, "error");
         }
     }
 
-    /// <summary>扫描图纸根目录，对库缺的 PDF 自动登记 + 入队抽取。只增不删。</summary>
-    public async Task<object> SyncFolderAsync(CancellationToken ct)
+    /// <summary>
+    /// 扫描图纸根目录：名称不重复的图纸全部按正常新增处理；
+    /// 名称重复的**逐条**列入 duplicates 交人工复核（不静默跳过、也不自动覆盖）。
+    /// 传入 decisions（key → dedupe/overwrite）即按人工决定执行；未给出的重复项保持待复核。
+    /// </summary>
+    public async Task<object> SyncFolderAsync(CancellationToken ct, IReadOnlyDictionary<string, DupAction>? decisions = null)
     {
         var existing = _store.AllDrawingKeys();
-        var added = new List<ImportResult>();
+        var items = new List<ImportResult>();
+        var duplicates = new List<object>();
         int skipped = 0;
         foreach (var f in _files.ListDrawings())
         {
             var key = Path.GetFileNameWithoutExtension(f.Name);
-            if (existing.Contains(key)) { skipped++; continue; }
+            if (existing.Contains(key))
+            {
+                var pid = _store.FindLatestProfile(key)?.Id;
+                var action = DupAction.Prompt;
+                if (decisions is not null && decisions.TryGetValue(key, out var act))
+                    action = act;
+                if (action == DupAction.Dedupe)
+                {
+                    skipped++;
+                    items.Add(new ImportResult(pid, f.Name, key, null, "deduplicated", pid));
+                }
+                else if (action == DupAction.Overwrite)
+                {
+                    // 覆盖：磁盘文件已是新版本，重走完整流程（重解析 + 重新抽逻辑图块）
+                    try
+                    {
+                        await AnalyzeAsync(key, ct);
+                        var found = _store.FindLatestProfile(key)
+                                    ?? throw new V2Exception($"剖析后未找到档案：{key}");
+                        _store.SetBlockStatus(found.Id, "pending", null);
+                        EnqueueBlockExtraction(found.Id);
+                        items.Add(new ImportResult(found.Id, f.Name, key, null, "replaced", pid));
+                    }
+                    catch (Exception e)
+                    {
+                        items.Add(new ImportResult(null, f.Name, key, e.Message, "error", pid));
+                    }
+                }
+                else
+                {
+                    duplicates.Add(new { drawingKey = key, fileName = f.Name, profileId = pid });
+                }
+                continue;
+            }
             try
             {
                 await AnalyzeAsync(key, ct);
@@ -277,22 +466,34 @@ public sealed class V2Service
                             ?? throw new V2Exception($"剖析后未找到档案：{key}");
                 _store.SetBlockStatus(found.Id, "pending", null);
                 EnqueueBlockExtraction(found.Id);
-                added.Add(new ImportResult(found.Id, f.Name, key, null));
+                items.Add(new ImportResult(found.Id, f.Name, key, null, "added"));
                 existing.Add(key);
             }
             catch (Exception e)
             {
-                added.Add(new ImportResult(null, f.Name, key, e.Message));
+                items.Add(new ImportResult(null, f.Name, key, e.Message, "error"));
             }
         }
-        return new { added = added.Count(x => x.Error is null), skipped, items = added };
+        return new
+        {
+            added = items.Count(x => x.Error is null && x.Status is "added" or "replaced"),
+            skipped,
+            duplicateCount = duplicates.Count,
+            duplicates,
+            items,
+        };
     }
 
     /// <summary>查询档案逻辑块抽取状态。</summary>
     public object? GetBlockStatus(long profileId) => _store.GetBlockStatus(profileId);
 
-    /// <summary>把上传流落盘到 Files:Root/drawings/，安全文件名 + 同名去重。</summary>
-    private (string safeName, string drawingKey, string physicalPath) StageDrawing(Stream stream, string fileName)
+    /// <summary>
+    /// 把上传流落盘到 Files:Root/drawings/，安全文件名。
+    /// allowOverwrite=false（默认）同名自动改名 _1/_2 防覆盖；
+    /// allowOverwrite=true（人工选择「覆盖」）直接覆盖同名旧文件。
+    /// </summary>
+    private (string safeName, string drawingKey, string physicalPath) StageDrawing(
+        Stream stream, string fileName, bool allowOverwrite = false)
     {
         // PDF 魔数校验（同一流先读魔数再复位，复用给落盘）
         var head = new byte[5];
@@ -308,8 +509,11 @@ public sealed class V2Service
 
         var safe = SanitizeFileName(fileName);
         var target = Path.Combine(_filesRoot, safe);
-        int k = 1;
-        while (File.Exists(target)) { target = Path.Combine(_filesRoot, InsertBeforeExt(safe, $"_{k}")); k++; }
+        if (!allowOverwrite)
+        {
+            int k = 1;
+            while (File.Exists(target)) { target = Path.Combine(_filesRoot, InsertBeforeExt(safe, $"_{k}")); k++; }
+        }
         var safeName = Path.GetFileName(target);
         using (var outStream = File.Create(target))
             stream.CopyTo(outStream);
@@ -411,6 +615,270 @@ public sealed class V2Service
 
     /// <summary>比对记录列表（历史回溯）。</summary>
     public IReadOnlyList<object> CompareRecords(int limit) => _store.ListCompareRecords(limit);
+
+    // ================= 缺标红二次局部重 OCR（m2.7-reocr-miss） =================
+
+    /// <summary>
+    /// 对已映射落点、且所在块匹配良好的「缺标红」元素做二次局部重 OCR 确认。
+    /// 命中声明文本（LooseKey 包含 / 编辑距离≤1）→ 翻绿，纠正整图盲 OCR 漏检误红（如 1721「模式」）。
+    ///
+    /// <para>门禁（稳定性护栏）：仅当 Top 块绿数足够（≥ max(3, 元素数/2)）才信任映射落点，
+    /// 避免「整块都对不上」的误红被翻绿；仅处理有照片落点（L1/L2 映射）的缺标红元素，
+    /// 不处理无落点（L3）的红（那里无可靠区域可重 OCR）。</para>
+    /// </summary>
+    private async Task ReOcrConfirmMissingRedsAsync(string photoPath, BlockTextMatcher.MatchResult mr,
+        CancellationToken ct)
+    {
+        var top = mr.Top;
+        if (top is null || top.Elements.Count == 0) return;
+        // 块匹配良好才信任映射落点：以「参与判定的文本元素（绿+红，不含灰色 d 类/说明性跳过）」
+        // 为准，要求绿数 ≥ 参与元素数的 2/3 且至少 2 个绿。1721 实测 5 绿 / 1 红（11 灰为 d 类不参与），
+        // 5 ≥ max(2, 6*2/3=4) → 通过；整块都对不上的块（绿<红）则不信任映射、跳过重 OCR。
+        int part = top.NGreen + top.NRed;
+        if (part == 0) return;
+        if (top.NGreen < Math.Max(2, part * 2 / 3)) return;
+
+        var reds = top.Elements
+            .Where(e => e.Color == BlockTextMatcher.Red && e.PhotoNorm is { Length: 4 })
+            .ToList();
+        if (reds.Count == 0) return;
+
+        // 【P1·两段式自适应外扩 2026-10-13】原实现固定 expand=0.30 一次，命中率实测仅 5/46。
+        //   根因：仿射映射输出的是**轴对齐矩形**（丢掉旋转信息），对旋转 90° 的竖排文字会
+        //   严重失真——实测 AC-N 照片真值 170x290（竖长，w/h=0.59）而落点框是 241x100
+        //   （横长，w/h=2.42）；0.30 外扩后高度仅 159px，**盖不住 290px 高的竖排字**，
+        //   外扩到 0.50（高度 199px + reocr 内部 MARGIN_RATIO=0.5 再外扩）才读到。
+        //   改为：先按 0.30 快速尝试（多数横排场景够用，零额外开销），**仅对未命中的元素**
+        //   再退到 0.60 重试一次。两段合计命中率 7/46（救回 1784/1785 的 AC-N），
+        //   0.30 就能命中的场景耗时完全不变。
+        //   ⚠ 0.30 是刻意标定的「够用下限」，勿下调：更小会让落点框偏半个字宽读不到字。
+        var regions = reds.Select(e => ExpandNorm(e.PhotoNorm!, 0.30)).ToList();
+        var first = await _py.ReOcrAsync(photoPath, regions, ct);
+        // 转成本地可变列表，便于把第二轮结果回填到对应下标
+        var reocr = first.Select(x => (IReadOnlyList<ReOcrText>?)x).ToList();
+
+        // 找出首轮未命中的元素，用 0.60 再试一次（只跑这些，不重跑已命中的）
+        var retryIdx = new List<int>();
+        for (int i = 0; i < reds.Count; i++)
+        {
+            if (ReOcrHitAny(reds[i].Text, reocr[i])) continue;
+            retryIdx.Add(i);
+        }
+        if (retryIdx.Count > 0)
+        {
+            var regions2 = retryIdx.Select(i => ExpandNorm(reds[i].PhotoNorm!, 0.60)).ToList();
+            var reocr2 = await _py.ReOcrAsync(photoPath, regions2, ct);
+            for (int k = 0; k < retryIdx.Count; k++)
+            {
+                if (k < reocr2.Count && reocr2[k] is { Count: > 0 })
+                    reocr[retryIdx[k]] = reocr2[k];
+            }
+        }
+
+        for (int i = 0; i < reds.Count; i++)
+        {
+            var ev = reds[i];
+            var texts = reocr.Count > i ? reocr[i] : null;
+            if (texts is null || texts.Count == 0) continue;
+            if (string.IsNullOrEmpty(ev.Text)) continue;
+
+            foreach (var t in texts)
+            {
+                if (t.Conf < 0.50) continue;
+                // 【P2b 关键·两级判据】先用**严格**判据判断「这个检出框可否采纳」。
+                //   严格判据排除两类污染（均为实测硬证据）：
+                //     ① 邻居误判：AC-L/AC-N 的 LooseKey 编辑距离=1，通用模糊判据会互相命中。
+                //        实测扫描 10 个 AC-L/AC-N 元素（rec 1809/1808/1793/1760/1759），
+                //        其中 4 个是这种误判翻绿。现改用「编码分段逐段精确相等」（见 ReOcrHit）。
+                //     ② 合并框：expand=0.60 会检出 "AC-N AC-L"（w/h=2.014 横长），
+                //        分段数 4 != 2 -> 严格判据不命中。
+                var strictHit = ReOcrHit(ev.Text, t.Text, strict: true);
+                // 翻绿用宽松判据：区域内确实存在这处文字即算命中（合并框也算）。
+                if (!strictHit && !ReOcrHit(ev.Text, t.Text, strict: false)) continue;
+
+                ev.Color = BlockTextMatcher.Green;
+                ev.Hit = true;
+                // 【P2b】命中后用重 OCR 检出框替换仿射落点。
+                //   理由：仿射映射只对框中心做变换、输出轴对齐矩形，**旋转信息被丢弃** ->
+                //   竖排文字被画成横框（实测 AC-N 真值竖长 170x290，落点框横长 241x100）。
+                //   重 OCR 是唯一同时含正确位置与正确形状的数据源。
+                //   仅严格命中才采纳框；宽松命中（合并框 / 邻居）只翻绿、沿用仿射落点。
+                var replaced = false;
+                var rejected = false;
+                if (strictHit && t.Norm is { Length: 4 } && t.Norm[2] > 0 && t.Norm[3] > 0
+                    && t.Norm[2] <= 0.5 && t.Norm[3] <= 0.5)
+                {
+                    var dcx = (t.Norm[0] + t.Norm[2] / 2) - (ev.PhotoNorm![0] + ev.PhotoNorm[2] / 2);
+                    var dcy = (t.Norm[1] + t.Norm[3] / 2) - (ev.PhotoNorm![1] + ev.PhotoNorm[3] / 2);
+                    var dist = Math.Sqrt(dcx * dcx + dcy * dcy);
+                    var diag = Math.Sqrt(ev.PhotoNorm[2] * ev.PhotoNorm[2]
+                                       + ev.PhotoNorm[3] * ev.PhotoNorm[3]);
+                    if (dist <= diag * ReOcrAdoptRadius)
+                    {
+                        ev.PhotoNorm = new[] { t.Norm[0], t.Norm[1], t.Norm[2], t.Norm[3] };
+                        replaced = true;
+                    }
+                    else
+                    {
+                        rejected = true;
+                        _logger.LogDebug(
+                            "二次重OCR检出框距原落点 {Dist:F4} > 允许 {Limit:F4}（疑为无关区域），保留仿射落点",
+                            dist, diag * ReOcrAdoptRadius);
+                    }
+                }
+                // 【P2c 竖排判定 —— 唯一可用信号是「照片上检出框自身的宽高比」】
+                //   用户纠错（已实测确认，用户是对的）：不能用「文字所在块/轮廓是否竖向」判竖排。
+                //     · 图纸侧 source=outline_ocr 是原向横排与旋转转曲**合并后统一打的标签**
+                //       （logical_blocks.py L1080 `_ocr_hits=_orig_hits+_rot_hits` / L1107），
+                //       落库后无法区分 -> 不能用。
+                //     · 图纸 bbox 记录的是「旋转校正后回算到页面坐标的形状」，实测 AC-N 图纸
+                //       w/h=1.82（横长）而照片真值 0.59（竖长）-> 也不能用。
+                //     · OCR angle 不可靠：RapidOCR 四点框点序不保证上边缘在前，竖排返回 ~0。
+                //   照片侧检出框的宽高比**直接反映「这段文字在照片上是怎么排的」**。
+                //   实测 30 条真实检出：竖排 AC 标记 w/h in [0.722, 0.923]，
+                //   横排文本（85/S485/485/合并框）w/h in [1.679, 2.828] —— 两簇完全分离。
+                ev.Vertical = replaced && t.IsVertical;
+                ev.Reason = "二次局部重OCR命中（缺标红纠正）：落点区域检出声明文本，整图盲OCR漏检"
+                    + (!strictHit
+                        ? "（检出为邻近/合并文本，沿用仿射落点以免张冠李戴）"
+                        : rejected
+                            ? "（检出框距原落点过远，保留仿射落点）"
+                            : replaced
+                                ? (t.IsVertical
+                                    ? $"；落点已用重OCR检出框校正，检出为竖排（w/h={t.W / t.H:F2}）"
+                                    : "；落点已用重OCR检出框校正")
+                                : "（沿用仿射落点）");
+                top.NRed = Math.Max(0, top.NRed - 1);
+                top.NGreen += 1;
+                break;
+            }
+        }
+    }
+
+    /// <summary>该落点区域是否已检出声明文本（宽松判据：编码分段精确 / LooseKey 精确 / 长键编辑距离≤1 / 包含）。
+    /// 仅用于筛「需要用更大外扩重试」的元素。</summary>
+    private static bool ReOcrHitAny(string? elText, IReadOnlyList<ReOcrText>? texts)
+    {
+        if (texts is null || texts.Count == 0 || string.IsNullOrEmpty(elText)) return false;
+        foreach (var t in texts)
+            if (t.Conf >= 0.50 && ReOcrHit(elText, t.Text, strict: false))
+                return true;
+        return false;
+    }
+
+    /// <summary>命中判据。<paramref name="strict"/> 的语义见方法体注释。</summary>
+    private static bool ReOcrHit(string elText, string reText, bool strict)
+    {
+        var elKey = TextNormalizer.LooseKey(elText);
+        var reKey = TextNormalizer.LooseKey(reText);
+        if (elKey.Length == 0 || reKey.Length == 0) return false;
+
+        // ── 编码型标识符（如 AC-L / PC-P1HVQ / PQ3-8）必须走「按分隔符分段逐段精确相等」──
+        //   原因（实测硬证据）：LooseKey 会剥掉分隔符，'AC-L'→'ACL'、'AC-N'→'ACN'，
+        //   两者**编辑距离恰为 1**。若走通用的「编辑距离≤1」模糊判据，
+        //   AC-L 的落点区域里检出 'AC-N' 就会被判命中 → **把邻居当成本元素**。
+        //   实测扫描 10 个 AC-L/AC-N 元素（records 1809/1808/1793/1760/1759），
+        //   其中 **4 个是这种误判翻绿**（rec1809 的 AC-L 与 AC-N 互相误判、
+        //   rec1793/1760 的 AC-N 被 'AC-L' 误判）。
+        //   同时分段判据天然排除「合并框」：'AC-N AC-L' 分 4 段 ≠ 'AC-L' 的 2 段 → 不命中。
+        var elParts = SplitCodeParts(elText);
+        if (elParts.Count >= 2)
+        {
+            var reParts = SplitCodeParts(reText);
+            if (reParts.Count != elParts.Count) return false;
+            for (int i = 0; i < elParts.Count; i++)
+                if (!string.Equals(elParts[i], reParts[i], StringComparison.OrdinalIgnoreCase))
+                    return false;
+            return true;
+        }
+
+        if (string.Equals(reKey, elKey, StringComparison.Ordinal)) return true;
+
+        // 通用模糊判据：仅对「足够长」的键启用编辑距离。
+        // ⚠ 长度门槛提到 5：AC-L/AC-N 的 LooseKey 长度为 3，编辑距离 1 就跨了另一个标识符，
+        //   属于「不同型号」而非「同一型号的 OCR 误识」，必须靠上面的分段判据区分。
+        if (!strict && elKey.Length >= 5 && reKey.Length >= 5 && Levenshtein(elKey, reKey) <= 1)
+            return true;
+
+        // 包含关系（只用于「是否翻绿」：区域内确实有这处文字即算命中）
+        if (!strict)
+        {
+            var c = TextNormalizer.Contains(reKey, elKey);
+            if (c is TextMatch.Exact or TextMatch.Normalized) return true;
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// 按非字母数字分隔符把编码型标识符切成段（NFKC 归一 + 转大写）。
+    /// 'AC-L' → ["AC","L"]；'AC-N AC-L' → ["AC","N","AC","L"]；'模式' → ["模式"]。
+    /// </summary>
+    private static List<string> SplitCodeParts(string? s)
+    {
+        var list = new List<string>();
+        if (string.IsNullOrEmpty(s)) return list;
+        var cur = new StringBuilder();
+        foreach (var ch in s.Normalize(NormalizationForm.FormKC))
+        {
+            if (char.IsAsciiLetterOrDigit(ch) || ch >= 0x4E00 && ch <= 0x9FFF)
+            {
+                cur.Append(char.ToUpperInvariant(ch));
+            }
+            else if (cur.Length > 0)
+            {
+                list.Add(cur.ToString());
+                cur.Clear();
+            }
+        }
+        if (cur.Length > 0) list.Add(cur.ToString());
+        return list;
+    }
+
+    /// <summary>
+    /// 【P2b·采纳护栏】检出框中心与原落点中心的距离上限（以「原落点框对角线」为单位）。
+    ///
+    /// <para><b>标定依据（实测 <c>_p2b_calib</c>，n=30 条真实检出）</b>：
+    /// 正确自身检出的距离 min=0.02 / 中位 0.28 / max=1.06；
+    /// 邻居检出的距离 min=0.01 / 中位 1.02 / max=1.47 —— <b>两者区间重叠，距离无法用来区分</b>，
+    /// 所以**不能用距离来判断「这是不是本元素」**，只能用文本（见 ReOcrHit 的分段判据）。</para>
+    ///
+    /// <para>本常量只作「跑飞兜底」：实测 AC-L/AC-N 这类紧邻元素的仿射落点会**系统性串位**
+    /// （rec1809 两个元素的落点互相对调，rec1808 的 AC-L 落点框到了 AC-N 上，串位达 1.06×对角线），
+    /// 因此上限不能按「就近」收紧，否则会把**真正的修正**给挡掉。取 2.0 覆盖实测 max=1.06
+    /// 并留近一倍余量；超过则视为检出到了完全无关的区域 → 保留原仿射落点。</para>
+    /// </summary>
+    private const double ReOcrAdoptRadius = 2.0;
+
+
+    /// <summary>把归一化 bbox 按 ratio 比例向外扩张并裁剪到 [0,1]。</summary>
+    private static double[] ExpandNorm(double[] nb, double ratio)
+    {
+        var x = nb[0]; var y = nb[1]; var w = nb[2]; var h = nb[3];
+        var dw = w * ratio; var dh = h * ratio;
+        var nx = Math.Max(0.0, x - dw);
+        var ny = Math.Max(0.0, y - dh);
+        var nw = Math.Min(1.0 - nx, w + 2 * dw);
+        var nh = Math.Min(1.0 - ny, h + 2 * dh);
+        return new[] { nx, ny, nw, nh };
+    }
+
+    /// <summary>编辑距离（m2.7 复用于缺标红重 OCR 命中判定）。</summary>
+    private static int Levenshtein(string a, string b)
+    {
+        if (string.IsNullOrEmpty(a)) return b.Length;
+        if (string.IsNullOrEmpty(b)) return a.Length;
+        var d = new int[a.Length + 1, b.Length + 1];
+        for (int i = 0; i <= a.Length; i++) d[i, 0] = i;
+        for (int j = 0; j <= b.Length; j++) d[0, j] = j;
+        for (int i = 1; i <= a.Length; i++)
+            for (int j = 1; j <= b.Length; j++)
+            {
+                var cost = a[i - 1] == b[j - 1] ? 0 : 1;
+                d[i, j] = Math.Min(Math.Min(d[i - 1, j] + 1, d[i, j - 1] + 1), d[i - 1, j - 1] + cost);
+            }
+        return d[a.Length, b.Length];
+    }
+
 
     // ---------------- 逻辑图块（P2 · 方案 §4） ----------------
 
@@ -642,7 +1110,8 @@ public sealed class V2Service
             throw new V2Exception($"档案 {profileId} 还没有逻辑图块，请先 POST /api/drawingsv2/profiles/{profileId}/blocks 提取");
 
         var sw = System.Diagnostics.Stopwatch.StartNew();
-        var obsJson = await _py.ObserveAsync(photoPhys, ct);
+        var photoShaValue = Sha256Of(photoPhys);
+        var obsJson = await ObserveCachedAsync(photoPhys, photoShaValue, ct);
         JsonElement obsRoot;
         using (var doc = JsonDocument.Parse(obsJson)) obsRoot = doc.RootElement.Clone();
 
@@ -656,7 +1125,7 @@ public sealed class V2Service
         {
             profileId,
             photo = photoPhys,
-            photoSha256 = Sha256Of(photoPhys),
+            photoSha256 = photoShaValue,
             nPhotoTexts = photoTexts.Count,
             nPhotoCodes = photoCodes.Count,
             quality = new { usable = quality.Usable, reasons = quality.Reasons, ocrTexts = quality.OcrTexts },
@@ -1030,7 +1499,9 @@ public sealed class V2Service
         string geometryMethod = "";
         if (withObserve)
         {
-            var obsJson = await _py.ObserveAsync(photoPhys, ct);
+            // B1：走 observe 磁盘缓存（照片像素未变时可复用，避免 DecisionVersion bump 后全库重算感知）
+            // photoShaValue 已在 M1 查询前算好，直接复用，避免重复读文件算 sha
+            var obsJson = await ObserveCachedAsync(photoPhys, photoShaValue, ct);
             obsDoc = JsonDocument.Parse(obsJson);
             if (obsDoc.RootElement.TryGetProperty("geometry", out var gmEl)
                 && gmEl.ValueKind == JsonValueKind.Object)
@@ -1075,6 +1546,11 @@ public sealed class V2Service
                     var pCodes = BlockTextMatcher.ExtractPhotoCodes(obsDoc.RootElement);
                     var pQual = BlockTextMatcher.ExtractQuality(obsDoc.RootElement);
                     var mr = BlockTextMatcher.Match(lb, pTexts, pQual, pCodes);
+                    // 【m2.7-reocr-miss】缺标红二次局部重 OCR：块匹配良好时，对已映射落点的缺标红元素
+                    // 在落点区域高倍放大+降噪重 OCR，命中声明文本则翻绿，纠正整图盲 OCR 漏检误红（如 1721「模式」）。
+                    // 失败静默回落，不影响主判定。
+                    try { await ReOcrConfirmMissingRedsAsync(photoPhys, mr, ct); }
+                    catch (Exception ex) { _logger.LogWarning(ex, "缺标红二次重OCR 失败（已忽略，回落主判定）"); }
                     blockMatchDto = new
                     {
                         mr.Enabled,
