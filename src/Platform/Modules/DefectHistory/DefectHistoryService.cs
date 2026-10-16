@@ -232,6 +232,7 @@ public class DefectHistoryService
                 rows.Add(new
                 {
                     row = GetInt(r, "row"),
+                    rowKey = GetStr(r, "rowKey"),
                     date = GetStr(r, "date"),
                     line = GetStr(r, "line"),
                     model = GetStr(r, "model"),
@@ -244,7 +245,8 @@ public class DefectHistoryService
                 });
             }
         }
-        return new { ok = true, file = GetStr(root, "file"), total = GetInt(root, "total"), rows };
+        return new { ok = true, file = GetStr(root, "file"), total = GetInt(root, "total"),
+                     version = GetStr(root, "version"), rows };
     }
 
     /// <summary>POST /add：单条录入（multipart：表单字段 + files["image"] 可多张）。发生工程/处理方式支持手动录入（自由文本）。</summary>
@@ -410,6 +412,15 @@ public class DefectHistoryService
     /// body: {"rows":[3,5,7]} → {ok, deleted}</summary>
     public object BatchDelete(JsonElement body)
     {
+        // 强一致删除：优先行稳定键 rowKeys（内容派生、不可变）+ version 乐观锁；
+        // rows（位置索引）仅作兼容回退。服务端在写事务内由 rowKey 反解当前行号。
+        var rowKeys = new List<string>();
+        var version = "";
+        if (body.TryGetProperty("rowKeys", out var rk) && rk.ValueKind == JsonValueKind.Array)
+            foreach (var x in rk.EnumerateArray())
+            { var t = x.GetString(); if (!string.IsNullOrWhiteSpace(t)) rowKeys.Add(t!); }
+        if (body.TryGetProperty("version", out var vv) && vv.ValueKind == JsonValueKind.String)
+            version = vv.GetString() ?? "";
         var rows = new List<int>();
         if (body.TryGetProperty("rows", out var ra) && ra.ValueKind == JsonValueKind.Array)
         {
@@ -419,12 +430,45 @@ public class DefectHistoryService
                     rows.Add(v);
             }
         }
-        if (rows.Count == 0)
-            throw new DefectHistoryException("rows 不能为空（行号 >= 0）");
-        var json = RunPython(new[] { "batch_delete", "--root", _root, "--rows", JsonSerializer.Serialize(rows) }, isWrite: true);
+        if (rowKeys.Count == 0 && rows.Count == 0)
+            throw new DefectHistoryException("rowKeys/rows 不能为空");
+        var args = new List<string> { "batch_delete", "--root", _root };
+        if (rowKeys.Count > 0) { args.Add("--row_keys"); args.Add(JsonSerializer.Serialize(rowKeys)); }
+        if (rows.Count > 0) { args.Add("--rows"); args.Add(JsonSerializer.Serialize(rows)); }
+        if (!string.IsNullOrWhiteSpace(version)) { args.Add("--version"); args.Add(version); }
+        var json = RunPython(args.ToArray(), isWrite: true);
         using var doc = JsonDocument.Parse(json);
         var root = doc.RootElement;
         return new { ok = true, deleted = GetInt(root, "deleted"), file = GetStr(root, "file") };
+    }
+
+    /// <summary>备份兜底（系统自动执行，不暴露给 H5）：每次成功写由 Python 自动落快照；
+    /// 此处仅提供「是否需要补备份」的零成本判断 + 手动触发入口，供定时 Worker 调用。</summary>
+    internal (bool needed, string newest) BackupNeededInternal()
+    {
+        var book = Path.Combine(_root, BOOK_FILE);
+        if (!File.Exists(book)) return (false, "");
+        var bdir = Path.Combine(_root, "_backup");
+        string newest = "";
+        var newestUtc = DateTime.MinValue;
+        if (Directory.Exists(bdir))
+        {
+            foreach (var f in Directory.GetFiles(bdir, "*.xlsx"))
+            {
+                var t = File.GetLastWriteTimeUtc(f);
+                if (t > newestUtc) { newestUtc = t; newest = Path.GetFileName(f); }
+            }
+        }
+        if (newestUtc >= File.GetLastWriteTimeUtc(book)) return (false, newest);
+        return (true, newest);
+    }
+
+    internal object BackupInternal()
+    {
+        var json = RunPython(new[] { "backup_now", "--root", _root }, isWrite: true);
+        using var doc = JsonDocument.Parse(json);
+        var root = doc.RootElement;
+        return new { ok = true, backup = GetStr(root, "backup") };
     }
 
     /// <summary>GET /image：返回某行第 i 张不良图片（固定汇总工作簿；thumb=true 返回缩略图）。

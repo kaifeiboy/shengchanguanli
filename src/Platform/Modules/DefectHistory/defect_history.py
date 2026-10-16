@@ -16,7 +16,7 @@ defect_history.py —— 不良履历引擎（底层重构 v2，单工作簿单 
   meta / query / add_single / batch_import / delete_row / export / template /
   extract_images / analysis / analysis_auto
 """
-import os, sys, io, json, time, glob, datetime, shutil, zipfile, functools, re
+import os, sys, io, json, time, glob, datetime, shutil, zipfile, functools, re, hashlib
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 try:
     from openpyxl import load_workbook, Workbook
@@ -617,23 +617,376 @@ def invalidate_sidecar(root):
         pass
 
 
-def write_book(root, mutate_fn):
-    """load → mutate → 保存 .tmp → wb.close（释放 .tmp 句柄！）→ 备份 → os.replace → 失效 sidecar。
+# ---------------- 写前/写后 防护（防图片丢失 + 防错配） ----------------
 
-    关键修复：wb.save 后必须 wb.close()，否则 wb 内部句柄持有 .tmp → Windows 上 os.replace 失败
-    （WinError 5 拒绝访问；即使目标 xlsx 本身可 rename 也无济于事——rename 的源 .tmp 被 wb 占用）。
+class DataChangedError(RuntimeError):
+    """乐观锁冲突：客户端持有的版本/目标行已过期，须刷新后重试（严禁猜测式删除）。"""
+
+
+class DataIntegrityError(RuntimeError):
+    """写后校验失败：已回滚到 .bak。"""
+
+
+def _check_office_lock(path):
+    """检测 Excel/WPS 的 ~$ 锁，避免并发写损坏（缺口①预防）。"""
+    d = os.path.dirname(path) or "."
+    lock = os.path.join(d, "~$" + os.path.basename(path))
+    if os.path.exists(lock):
+        raise ValueError("文件可能被 Excel/WPS 打开占用（检测到 %s），请先关闭再操作，避免并发写损坏数据。" % lock)
+
+
+def _norm_val(v):
+    """归一化：日期统一 yyyy-mm-dd（内存 date 与重开 datetime 仅类型不同、内容相同）。"""
+    if isinstance(v, datetime.datetime):
+        return v.strftime("%Y-%m-%d")
+    if isinstance(v, datetime.date):
+        return v.strftime("%Y-%m-%d")
+    return "%s" % v
+
+
+def _row_text_hash(rows):
+    """A-H 全列文本 sha256（写前/写后一致性校验，防内容被意外改动）。
+    覆盖 A日期 B线别 C型号 D原因 E数量 F发生工程 G(图片位,恒空) H处理方式。"""
+    h = hashlib.sha256()
+    for r in rows:
+        for c in range(0, 8):
+            h.update(_norm_val(r[c] if c < len(r) else "").encode("utf-8"))
+        h.update(b"\x1f")
+    return h.hexdigest()
+
+
+def _row_key(vals):
+    """行稳定键（内容派生、不可变）：A-H 全文 sha256 前16 位。
+    行号是位置（插入/删除即漂移）；本键与业务数据同源，任何增删改后仍指向同一行，
+    因此客户端持有它不会产生「过期索引」。内容相同的两行键相同 -> 服务端按出现序号消歧。"""
+    return _row_text_hash([vals])[:16]
+
+
+def row_keys(rows):
+    return [_row_key(r) for r in rows]
+
+
+def resolve_keys(rows, keys):
+    """稳定键 -> 当前行号（在同一事务内、基于当前快照解析）。
+    同键多行（内容重复）按出现序号一一对应消歧；返回行号集合。"""
+    idx_by_key = {}
+    for i, r in enumerate(rows):
+        idx_by_key.setdefault(_row_key(r), []).append(i)
+    dels = set()
+    used = {}
+    for k in keys:
+        cand = idx_by_key.get(k)
+        if not cand:
+            continue
+        n = used.get(k, 0)
+        if n < len(cand):
+            dels.add(cand[n])
+            used[k] = n + 1
+    return dels
+
+
+def table_version(root, rows=None):
+    """全表版本号：行键序列 + 文本哈希 + 图片数。客户端查询取一次，删除时回传做乐观锁。"""
+    path = book_path(root)
+    wb = load_workbook(path, data_only=True)
+    ws = wb[SHEET_NAME]
+    rr = rows if rows is not None else read_rows(ws)
+    imgs = len(sheet_images(ws)) if ws._images else len(in_cell_images(path, SHEET_NAME))
+    wb.close()
+    payload = "|".join(row_keys(rr)) + "#" + _row_text_hash(rr) + "#" + str(imgs)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+
+
+def _snapshot_expect(ws):
+    """写前从内存 ws 取期望：行数 / 图数 / A-H 文本 hash。"""
+    rows = read_rows(ws)
+    return len(rows), len(ws._images), _row_text_hash(rows)
+
+
+def _verify_after_write(root, exp_rows, exp_imgs, exp_text):
+    """提交后重开 LIVE 校验（封锁口②：静默损坏不可能）。任一不符抛 DataIntegrityError。
+    返回实际指纹 {rows,imgs,text,sha,sz,mt} 供写后更新完整性基线。"""
+    path = book_path(root)
+    wb = load_workbook(path, data_only=True)
+    ws = wb[SHEET_NAME]
+    rows = read_rows(ws)
+    act_rows = len(rows)
+    act_imgs = len(sheet_images(ws)) if ws._images else len(in_cell_images(path, SHEET_NAME))
+    act_text = _row_text_hash(rows)
+    wb.close()
+    problems = []
+    if act_rows != exp_rows:
+        problems.append("数据行数 %d→%d" % (exp_rows, act_rows))
+    if act_imgs != exp_imgs:
+        problems.append("图片数 %d→%d" % (exp_imgs, act_imgs))
+    if act_text != exp_text:
+        problems.append("A-H 文本哈希不一致(内容被改动)")
+    if problems:
+        raise DataIntegrityError("写后校验失败: " + "; ".join(problems))
+    return {"rows": act_rows, "imgs": act_imgs, "text": act_text,
+            "sha": _file_sha256(path), "sz": os.path.getsize(path),
+            "mt": os.path.getmtime(path)}
+
+
+def _rec_key_stable(vals, seq):
+    """稳定记录键（审计用）：日期|型号|问题原因|同键序号。仅用于校验/审计，不用于写时锚定。"""
+    base = "%s|%s|%s" % (str(vals[0] or ""), str(vals[2] or ""), str(vals[3] or ""))
+    k = base + "#" + str(seq.get(base, 0))
+    seq[base] = seq.get(base, 0) + 1
+    return k
+
+
+# ---------------- 完整性指纹 / 外部改动检测 / 版本化备份（预防为主·备份兜底） ----------------
+BACKUP_KEEP = 20          # _backup 滚动保留份数
+INTEGRITY_FILE = "_integrity.json"
+BACKUP_DIR = "_backup"
+
+
+def _file_sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _integrity_path(root):
+    return os.path.join(root, INTEGRITY_FILE)
+
+
+def _backup_dir(root):
+    return os.path.join(root, BACKUP_DIR)
+
+
+def _live_fingerprint(root, book=None):
+    """LIVE 指纹 {sha,rows,imgs,text,sz,mt}（文本 A-H 哈希）。"""
+    path = book or book_path(root)
+    fp = {"sha": _file_sha256(path), "sz": os.path.getsize(path),
+          "mt": os.path.getmtime(path)}
+    wb = load_workbook(path, data_only=True)
+    ws = wb[SHEET_NAME]
+    rows = read_rows(ws)
+    fp["rows"] = len(rows)
+    fp["imgs"] = len(sheet_images(ws)) if ws._images else len(in_cell_images(path, SHEET_NAME))
+    fp["text"] = _row_text_hash(rows)
+    wb.close()
+    return fp
+
+
+def _write_manifest_fp(root, fp):
+    try:
+        with open(_integrity_path(root), "w", encoding="utf-8") as f:
+            json.dump(fp, f, ensure_ascii=False)
+    except Exception:
+        pass
+
+
+def _read_manifest(root):
+    p = _integrity_path(root)
+    if not os.path.exists(p):
+        return None
+    try:
+        with open(p, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return None
+
+
+def _check_external_change(root):
+    """写前基线校验（防外部改动）：LIVE 被 Excel 手工编辑/替换/外部脚本改动时拦写。
+    快路径 size+mtime 未变→放行；慢路径全量指纹比对：行/图/文本结构性漂移→硬拦；
+    仅字节差异（无内容变化）→放行，避免误拦 Excel 无改动另存。"""
+    man = _read_manifest(root)
+    if not man:
+        return                      # 无基线（首跑/旧版）→ 放行，本次写后建立基线
+    path = book_path(root)
+    if not os.path.exists(path):
+        return
+    try:
+        st = os.stat(path)
+        if abs(st.st_mtime - man.get("mt", -1)) < 0.01 and st.st_size == man.get("sz", -1):
+            return                  # 未被触碰
+    except OSError:
+        return
+    fp = _live_fingerprint(root)
+    drift = []
+    if fp["rows"] != man.get("rows"):
+        drift.append("行数 %s→%s" % (man.get("rows"), fp["rows"]))
+    if fp["imgs"] != man.get("imgs"):
+        drift.append("图片数 %s→%s" % (man.get("imgs"), fp["imgs"]))
+    if fp["text"] != man.get("text"):
+        drift.append("文本内容变化")
+    if drift:
+        raise ValueError(
+            "检测到数据源被系统外部改动（%s）。为防覆盖/误删已停写。"
+            "请先用 restore 从备份恢复，或确认改动无误后删除 %s 解除基线再重试。"
+            % ("；".join(drift), _integrity_path(root)))
+
+
+def _snapshot_backup(root, tag=""):
+    """当前 LIVE 快照进 _backup（带完整性摘要），滚动保留最近 BACKUP_KEEP 份。"""
+    path = book_path(root)
+    d = _backup_dir(root)
+    os.makedirs(d, exist_ok=True)
+    ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+    base = "不良履历汇总_%s%s.xlsx" % (ts, ("_" + tag) if tag else "")
+    dst = os.path.join(d, base)
+    i = 1
+    while os.path.exists(dst):
+        dst = os.path.join(d, "不良履历汇总_%s%s__%d.xlsx" % (ts, ("_" + tag) if tag else "", i))
+        i += 1
+    shutil.copy2(path, dst)
+    try:
+        fp = _live_fingerprint(root, book=path)
+        with open(dst + ".json", "w", encoding="utf-8") as f:
+            json.dump({"ts": ts, "tag": tag, **fp}, f, ensure_ascii=False)
+    except Exception:
+        pass
+    snaps = sorted([x for x in os.listdir(d) if x.endswith(".xlsx")])
+    for old in snaps[:-BACKUP_KEEP]:
+        try:
+            os.remove(os.path.join(d, old))
+            s = os.path.join(d, old + ".json")
+            if os.path.exists(s):
+                os.remove(s)
+        except OSError:
+            pass
+    return dst
+
+
+def _verify_snapshot(xlsx):
+    """校验快照完整性（sha + 行/图/文本 对摘要）。返回 (ok, detail, summary)。"""
+    side = xlsx + ".json"
+    if not os.path.exists(xlsx):
+        return False, "快照文件不存在", None
+    if not os.path.exists(side):
+        return False, "缺少摘要(.json)，无法确认完整性", None
+    try:
+        with open(side, "r", encoding="utf-8") as f:
+            man = json.load(f)
+    except Exception as e:
+        return False, "摘要损坏: %s" % e, None
+    if _file_sha256(xlsx) != man.get("sha"):
+        return False, "快照 sha256 与摘要不符（损坏/被改）", man
+    wb = load_workbook(xlsx, data_only=True)
+    ws = wb[SHEET_NAME]
+    rows = read_rows(ws)
+    imgs = len(sheet_images(ws)) if ws._images else len(in_cell_images(xlsx, SHEET_NAME))
+    text = _row_text_hash(rows)
+    wb.close()
+    if len(rows) != man.get("rows") or imgs != man.get("imgs") or text != man.get("text"):
+        return False, "快照内容与摘要不符（行/图/文本）", man
+    return True, "OK", man
+
+
+# ---------------- 命令：backup_now / list_backups / restore（兜底恢复） ----------------
+def cmd_backup_now(args):
+    root = args.get("root")
+    if not root:
+        raise ValueError("缺少 --root")
+    dst = _snapshot_backup(root, tag="manual")
+    return {"ok": True, "backup": dst, "file": BOOK_NAME}
+
+
+def cmd_list_backups(args):
+    root = args.get("root")
+    if not root:
+        raise ValueError("缺少 --root")
+    d = _backup_dir(root)
+    if not os.path.isdir(d):
+        return {"ok": True, "backups": []}
+    out = []
+    for name in sorted(os.listdir(d)):
+        if not name.endswith(".xlsx"):
+            continue
+        ok, detail, man = _verify_snapshot(os.path.join(d, name))
+        out.append({"name": name, "valid": ok, "detail": detail,
+                    "rows": (man or {}).get("rows"), "imgs": (man or {}).get("imgs")})
+    return {"ok": True, "backups": out}
+
+
+def cmd_restore(args):
+    root = args.get("root")
+    ts = (args.get("ts") or "").strip()
+    if not root:
+        raise ValueError("缺少 --root")
+    _check_office_lock(book_path(root))
+    d = _backup_dir(root)
+    if not os.path.isdir(d):
+        raise ValueError("无备份目录，无法恢复")
+    cands = sorted([x for x in os.listdir(d) if x.endswith(".xlsx")])
+    if not cands:
+        raise ValueError("无可用备份快照")
+    target = None
+    if ts:
+        match = [x for x in cands if ts in x]
+        if not match:
+            raise ValueError("未找到备份快照: %s" % ts)
+        target = os.path.join(d, match[-1])
+    else:
+        for x in reversed(cands):
+            if _verify_snapshot(os.path.join(d, x))[0]:
+                target = os.path.join(d, x)
+                break
+        if not target:
+            raise ValueError("无校验通过的备份可恢复（快照均损坏）")
+    ok, detail, man = _verify_snapshot(target)
+    if not ok:
+        raise ValueError("拒绝恢复：快照校验失败（%s）" % detail)
+    pre = _snapshot_backup(root, tag="prerestore")          # 恢复前先留一份现状
+    shutil.copy2(target, book_path(root) + ".tmp")
+    safe_replace(book_path(root))                           # 提交（同时把旧 LIVE 存 .bak）
+    invalidate_sidecar(root)
+    fp = _live_fingerprint(root)
+    if (fp["rows"], fp["imgs"], fp["text"]) != (man.get("rows"), man.get("imgs"), man.get("text")):
+        raise DataIntegrityError("恢复后校验失败：LIVE 与快照不一致（行/图/文本）")
+    _write_manifest_fp(root, fp)
+    return {"ok": True, "restored_from": os.path.basename(target),
+            "prerestore_backup": pre, "rows": man.get("rows"), "imgs": man.get("imgs")}
+
+
+def write_book(root, mutate_fn):
+    """load → mutate → 写前期望 → 保存 .tmp → wb.close → safe_replace(提交+.bak) → 写后校验
+    → (失败自动回滚 .bak) → 失效 sidecar → 更新完整性基线 + 落可恢复快照。
+
+    防护（预防为主·备份兜底）：
+      - ~$ 锁检测（防 Excel/WPS 并发写损坏）；
+      - 写前外部改动检测（_check_external_change：LIVE 被系统外改动→拦写）；
+      - 强制浮动图（apply_imgs 恒 rebuild_images，openpyxl 原生保留，关闭 in-cell 剥离丢失，缺口①）；
+      - 写后全量校验 + 自动回滚（行数/图数/A-H 文本哈希，缺口②）；
+      - 成功后落 _backup 快照（兜底可恢复）+ 更新 _integrity.json 基线。
     """
     path = book_path(root)
+    _check_office_lock(path)
+    _check_external_change(root)                     # 写前外部改动检测（主防线）
     wb = load_workbook(path)
     mutate_fn(wb)
+    ws = wb[SHEET_NAME]
+    exp_rows, exp_imgs, exp_text = _snapshot_expect(ws)   # 写前期望（来自内存，提交后比对）
     wb.save(path + ".tmp")
     wb.close()   # 释放 .tmp 句柄，让 os.replace 的源文件不被任何句柄持有
     safe_replace(path)
     invalidate_sidecar(root)
-    restore = getattr(wb, "_in_cell_restore", None)
-    if restore:
-        inject_in_cell(path, restore)
-        invalidate_sidecar(root)
+    try:
+        fp = _verify_after_write(root, exp_rows, exp_imgs, exp_text)
+    except DataIntegrityError:
+        bak = path + ".bak"
+        if os.path.exists(bak):
+            try:
+                os.replace(bak, path)
+            except OSError:
+                pass
+        try:
+            _write_manifest_fp(root, _live_fingerprint(root))   # 回滚后重建基线
+        except Exception:
+            pass
+        raise
+    # 成功：更新基线 + 落兜底快照（失败不影响本次写）
+    _write_manifest_fp(root, fp)
+    try:
+        _snapshot_backup(root)
+    except Exception:
+        pass
 
 
 def write_book_locked(root, mutate_fn):
@@ -737,11 +1090,9 @@ def schedule_in_cell_restore(wb, kept):
 
 
 def apply_imgs(wb, ws, kept, is_in_cell):
-    """重嵌：浮动版 rebuild_images；in-cell 版挂载保存后注入"""
-    if is_in_cell:
-        schedule_in_cell_restore(wb, kept)
-    else:
-        rebuild_images(ws, kept)
+    """重嵌：统一浮动图（openpyxl 原生保留，永久规避 in-cell richData 被剥离丢失，缺口①）。
+    is_in_cell 仅保留签名兼容，已不再走 in-cell 后注入分支。"""
+    rebuild_images(ws, kept)
 
 
 # ---------------- 命令：meta ----------------
@@ -817,6 +1168,7 @@ def cmd_query(args):
         d = parse_date(vals[0])
         rows_out.append({
             "row": idx,
+            "rowKey": _row_key(vals),
             "date": d.strftime("%Y-%m-%d") if d else str(vals[0] or ""),
             "line": str(vals[1] or ""),
             "model": str(vals[2] or ""),
@@ -828,7 +1180,9 @@ def cmd_query(args):
             "imgCount": img_count_for_row(root, ws, idx),
         })
     wb.close()
-    return {"ok": True, "total": len(rows_out), "rows": rows_out}
+    # version 必须与删除端同基准：统一按「全表」计算（乐观锁对任一行变更都敏感）
+    return {"ok": True, "total": len(rows_out), "rows": rows_out,
+            "version": table_version(root)}
 
 
 # ---------------- 命令：add_single ----------------
@@ -1129,27 +1483,44 @@ def cmd_batch_import(args):
 def cmd_delete_row(args):
     root = args.get("root")
     row = int(args.get("row") or -1)
-    if not root or row < 0:
+    rk = (args.get("row_key") or "").strip()
+    ver = (args.get("version") or "").strip()
+    if not root or (row < 0 and not rk):
         raise ValueError("缺少 --root 或非法的 --row")
+    if rk and ver:
+        cur = table_version(root)
+        if cur != ver:
+            raise DataChangedError("数据已被其它操作修改（版本 %s -> %s），请刷新后重试。" % (ver, cur))
+
+    hit_row = -1
 
     def mutate(wb):
+        nonlocal hit_row
         ws = wb[SHEET_NAME]
         rows = read_rows(ws)
-        if row >= len(rows):
-            raise ValueError("行号越界: %d（共 %d 行）" % (row, len(rows)))
+        if rk:
+            got = resolve_keys(rows, [rk])
+            if not got:
+                raise ValueError("目标行已不存在（可能已被删除），请刷新后重试。")
+            trow = sorted(got)[0]
+        else:
+            trow = row
+        if trow >= len(rows):
+            raise ValueError("行号越界: %d（共 %d 行）" % (trow, len(rows)))
         imgs, is_in_cell = load_imgs_for_write(root, ws)
         kept = []
         for d, bdata, fmt in imgs:
-            if d < row:
+            if d < trow:
                 kept.append((d, bdata, fmt))
-            elif d > row:
+            elif d > trow:
                 kept.append((d - 1, bdata, fmt))
-        rows.pop(row)
+        rows.pop(trow)
         _rewrite(ws, rows)
         apply_imgs(wb, ws, kept, is_in_cell)
+        hit_row = trow
 
     write_book_locked(root, mutate)
-    return {"ok": True, "row": row, "file": BOOK_NAME}
+    return {"ok": True, "row": (hit_row if hit_row >= 0 else row), "file": BOOK_NAME}
 
 
 def cmd_batch_delete(args):
@@ -1157,27 +1528,56 @@ def cmd_batch_delete(args):
     行号集合内部按降序处理 + 图片索引按删除位移批量修正（与 cmd_delete_row 单条语义一致，杜绝误删/错位）。"""
     root = args.get("root")
     raw = args.get("rows")
+    raw_keys = args.get("row_keys")
+    ver = (args.get("version") or "").strip()
     if not root:
         raise ValueError("缺少 --root")
-    if raw is None:
-        raise ValueError("缺少 --rows")
-    try:
-        rows = sorted({int(r) for r in (json.loads(raw) if isinstance(raw, str) else list(raw))
-                       if isinstance(r, (int, float)) or str(r).lstrip('-').isdigit()})
-    except Exception:
-        raise ValueError("rows 参数不合法")
-    if not rows:
+    if raw is None and not raw_keys:
+        raise ValueError("缺少 --rows 或 --row-keys")
+    rows = []
+    keys = []
+    if raw is not None:
+        try:
+            rows = sorted({int(r) for r in (json.loads(raw) if isinstance(raw, str) else list(raw))
+                           if isinstance(r, (int, float)) or str(r).lstrip('-').isdigit()})
+        except Exception:
+            raise ValueError("rows 参数不合法")
+    if raw_keys:
+        try:
+            keys = [str(k).strip() for k in (json.loads(raw_keys) if isinstance(raw_keys, str) else list(raw_keys))
+                    if str(k).strip()]
+        except Exception:
+            raise ValueError("row_keys 参数不合法")
+    if not rows and not keys:
         return {"ok": True, "deleted": 0, "file": BOOK_NAME}
+    if ver:
+        cur = table_version(root)
+        if cur != ver:
+            raise DataChangedError("数据已被其它操作修改（版本 %s -> %s），请拒绝本次删除并刷新。"
+                                   % (ver, cur))
     import bisect
 
+    deleted = 0
+
     def mutate(wb):
+        nonlocal deleted
         ws = wb[SHEET_NAME]
         all_rows = read_rows(ws)
+        # ★ 强一致：稳定键在事务内基于「当前快照」解析为行号——无论客户端持有多久都不会过期
+        if keys:
+            resolved = resolve_keys(all_rows, keys)
+            miss = len(keys) - len(resolved)
+            sel = sorted(resolved)
+            if miss > 0:
+                raise DataChangedError("有 %d 条目标记录已不存在（可能已被删除），为避免误删已中止。" % miss)
+        else:
+            sel = rows
         total = len(all_rows)
-        if max(rows) >= total:
-            raise ValueError("行号越界: %d（共 %d 行）" % (max(rows), total))
+        if max(sel) >= total:
+            raise ValueError("行号越界: %d（共 %d 行）" % (max(sel), total))
         imgs, is_in_cell = load_imgs_for_write(root, ws)
-        dels = set(rows)
+        dels = set(sel)
+        deleted = len(dels)
         # 数据行：保留非删除行（顺序不变）
         kept_rows = [r for i, r in enumerate(all_rows) if i not in dels]
         # 图片索引位移：新索引 = d - (删除行中 < d 的数量)；被删行图片随行丢弃
@@ -1192,7 +1592,7 @@ def cmd_batch_delete(args):
         apply_imgs(wb, ws, kept, is_in_cell)
 
     write_book_locked(root, mutate)
-    return {"ok": True, "deleted": len(rows), "file": BOOK_NAME}
+    return {"ok": True, "deleted": deleted, "file": BOOK_NAME}
 
 
 # ---------------- 命令：export ----------------
@@ -1811,6 +2211,7 @@ CMDS = {
     "export": cmd_export, "template": cmd_template,
     "extract_images": cmd_extract_images, "analysis": cmd_analysis,
     "analysis_auto": cmd_analysis_auto, "analysis_status": cmd_analysis_status,
+    "backup_now": cmd_backup_now, "list_backups": cmd_list_backups, "restore": cmd_restore,
 }
 
 

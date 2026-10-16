@@ -21,6 +21,8 @@ public sealed class DefectAnalysisWorker : BackgroundService
         // 启动时先跑一次（覆盖服务器在 2 号期间重启的情况）
         try { CheckAndRun(); }
         catch (Exception e) { _log.LogError("不良分析定时任务启动检查失败: {msg}", e.Message); }
+        try { CheckBackup(); }
+        catch (Exception e) { _log.LogError("备份定时任务启动检查失败: {msg}", e.Message); }
 
         while (!stoppingToken.IsCancellationRequested)
         {
@@ -28,7 +30,20 @@ public sealed class DefectAnalysisWorker : BackgroundService
             catch (OperationCanceledException) { break; }
             try { CheckAndRun(); }
             catch (Exception e) { _log.LogError("不良分析定时任务失败: {msg}", e.Message); }
+            try { CheckBackup(); }
+            catch (Exception e) { _log.LogError("备份定时任务失败: {msg}", e.Message); }
         }
+    }
+
+    /// <summary>系统自动定期备份（每小时检查）：若数据源较最新快照更新则补一份。
+    /// 与每次成功写的自动快照共同构成兜底，完全由系统执行，不依赖用户或 H5。</summary>
+    private void CheckBackup()
+    {
+        var (needed, _newest) = _svc.BackupNeededInternal();
+        if (!needed) return;
+        var res = _svc.BackupInternal();
+        _log.LogInformation("自动补备份不良履历（数据自最新快照后已变更）: backup={f}",
+            res.GetType().GetProperty("backup")?.GetValue(res));
     }
 
     private void CheckAndRun()
