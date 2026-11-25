@@ -1994,7 +1994,22 @@ FROM v2_compare_records WHERE session_id=$sid ORDER BY id";
     /// <b>四色结论完全不变</b>——本方法只写缺标红元素的 PhotoNorm（画框坐标），
     /// 不参与颜色/命中判定；bump 版本号是因为 M1 缓存命中会直接回放旧 ResponseJson，
     /// 不 bump 则重比拿不到新落点。</para></summary>
-    public const string DecisionVersion = "m2.8-mapransac";
+    /// <para>【2026-11-24 m2.9】删除旧文本巧合匹配器 InferViewFromBlind（0 调用）；
+    /// 修复 view 门禁对新范式的否决：blockMatch 有效时不再一律 NeedsReview。bump 以让 M1 缓存回放旧结论失效。</para></summary>
+    /// <para>【2026-11-25 m3.0】缺标红重 OCR 门槛由 2/3 放宽到 1/3（保留 ≥2 绿下限），
+    /// 让 4绿5红 这类块也触发局部补检（#1887 地暖阀/竖排 AC）。bump 以让 M1 缓存回放旧结论失效。</para></summary>
+    /// <para>【2026-11-25 m3.0.1】PQA(52) 图纸补录 AB 坐标更正：原 [0.514,0.397]（块右侧，错）
+    /// → 真实 [0.4828,0.370]（禁止强电正下方），消除毒锚点（ScaleX 0.397→1.37）。bump 让 M1 回放旧落点失效。</para></summary>
+    /// <para>【2026-11-25 m3.1】图纸元素唯一性判别下沉为底层管线环节（vpdf/element_unify.py）：
+    /// 取代原「仅 curve_text 且 _core_norm 全等」补丁，覆盖四个文本来源与包含/截断/相邻残片三类冗余。
+    /// 全库回归 21 图纸 288 元素精确删 6 条（56/63/66/72/73/74），另清 4 条灰色屏显冗余，新增 0。
+    /// 图纸元素集变化 → 块内匹配输入变化，bump 让 M1 缓存回放旧结论失效。</para></summary>
+    /// <para>【2026-11-25 m3.2】缺标红重 OCR 降本三改（observe/reocr.py）：降噪 7,21→5,15、
+    /// 强放大上限 6→3、canvas 长边封顶 2400（病态落点曾达 4608×3097、单区域 97.6s）。
+    /// 实测 26 红区域 + 50 条历史救回案例：命中结果 0 差异，端到端 52.1s→23.4s（-55%）。
+    /// 检出状态门控经实测否决（28 区域仅能跳过 2 个，收益不足，不改判定链路）。
+    /// 重 OCR 检出集可能变化 → bump 让 M1 缓存回放旧结论失效。</para></summary>
+    public const string DecisionVersion = "m3.2-reocr-cost";
 
     // ---------------- 逻辑图块仓储（P2 · 方案 §4） ----------------
 
