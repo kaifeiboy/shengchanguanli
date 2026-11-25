@@ -1589,28 +1589,52 @@ public sealed class V2Service
 
         if (string.IsNullOrWhiteSpace(view))
         {
-            // ★ 2026-09-30 问题1修复（历史记录失效）：此提前返回路径此前 recordId=null 且
-            //   从不调 SaveCompare —— 13:48 之后的比对全部未落库（历史列表消失）。
-            //   现按正常路径同款方式落库：counts 留空，历史列表 MergeBlockMatchCounts 会从
-            //   response_json.blockMatch.top 派生 green/red/yellow/gray（与缩略图配图同源）。
+            // ★ 2026-11-24 旧规则冲突修复：view 门禁不再否决新范式结论。
+            //   新范式（2026-09-26 §0.5 用户拍板）以「照片 OCR 命中逻辑图块」为准，判定不依赖 view；
+            //   blockMatch 已在 L1530-1588（门禁之前）算好。此前无论 blockMatch 是否有效，
+            //   只要 view 为空就一律 result=NeedsReview + verdicts=[]，导致新范式算对四色结论
+            //   仍被旧门禁盖成「未产出结论」（#1887 等）。现改为：
+            //   · blockMatch 有效（有 top 且有命中/差异元素）→ 正式结论 Matched，不再 NeedsReview；
+            //   · blockMatch 无效（未建档/无候选）→ 保留 NeedsReview 兜底提示。
+            //   verdicts 仍留空数组以维持 H5/历史契约（H5 优先用 blockMatch 画四色）。
+            // ★ 2026-09-30 落库修复保留：此路径必须照常 SaveCompare，否则历史列表消失。
+            // ★ 必须与 compare 响应用同一套 camelCase 序列化口径：blockMatchDto 是匿名对象，
+            //   Enabled/Elements 默认是 PascalCase，若用默认序列化再查 "enabled"/"elements" 会恒为 false，
+            //   导致门禁永远走 NeedsReview（实测 1896 复现）。
+            var bmObj = blockMatchDto is null ? null : JsonSerializer.SerializeToNode(blockMatchDto, ResponseJsonCamel) as JsonObject;
+            JsonNode? bmTop = null;
+            bool bmValid = false;
+            if (bmObj is not null && bmObj.TryGetPropertyValue("top", out bmTop) && bmTop is JsonObject topObj)
+            {
+                // top 非空对象且有元素列表 → 视为有效结论（enabled=true）
+                var enabled = bmObj.TryGetPropertyValue("enabled", out var en) && en is JsonValue ev
+                              && ev.TryGetValue<bool>(out var eb) && eb;
+                var hasElements = topObj.TryGetPropertyValue("elements", out var els) && els is JsonArray ja && ja.Count > 0;
+                bmValid = enabled && hasElements;
+            }
+            var gateResult = bmValid ? "Matched" : "NeedsReview";
+            var gateReason = bmValid
+                ? "按逻辑图块文本命中产出四色标示结论（判定不依赖拍摄部位）。"
+                : (withObserve
+                    ? "照片证据不足，未产出比对结论。请拍清晰、正对部件的照片后重试。"
+                    : "未启用全图观测，无法进行对象判定。");
+
             var earlyResponse = new
             {
                 recordId = (long?)null,
                 profileId,
                 drawingKey,
                 profileStatus,
-                requiresViewSelection = true,
-                result = "NeedsReview",
-                reason = withObserve
-                    ? "照片证据不足，未产出比对结论。请拍清晰、正对部件的照片后重试。"   // ★ 2026-09-28 去部位化文案（原文案「请选择拍摄部位」已过时）
-                    : "未启用全图观测，无法进行对象判定。",
+                requiresViewSelection = !bmValid,
+                result = gateResult,
+                reason = gateReason,
                 viewCandidates,
                 photo = photoPhys,
                 photoUrl = $"/drawingsv2-photos/{Path.GetRelativePath(PhotoDir, photoPhys).Replace('\\', '/')}",
                 photoSha256 = photoShaValue,
                 geometryApplied,
                 geometryMethod,
-                blockMatch = blockMatchDto,   // ★ 2026-09-28：view 缺失时仍返回型号驱动的逻辑图块结论
+                blockMatch = blockMatchDto,   // ★ 新范式结论：view 缺失时仍返回型号驱动的逻辑图块结论
                 drawingPdfPath = _store.ProfilePdfPath(profileId) ?? ResolvePdf(drawingKey),
                 drawingPageIndex = 0,
                 verdicts = Array.Empty<object>()
@@ -1646,8 +1670,8 @@ public sealed class V2Service
                     selectedView: null, sessionId: sessionId,
                     paramsSnapshotJson: JsonSerializer.Serialize(new
                     {
-                        result = "NeedsReview",
-                        requiresViewSelection = true,
+                        result = gateResult,
+                        requiresViewSelection = !bmValid,
                         geometryMethod,
                         geometryApplied,
                         photoName

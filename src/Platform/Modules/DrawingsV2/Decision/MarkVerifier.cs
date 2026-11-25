@@ -222,95 +222,10 @@ public static class MarkVerifier
         }
     }
 
-    // ---------------- 入口 ----------------
-
-    /// <summary>
-    /// 从盲检结果自动推断照片拍的是哪个视图（Stage 3 自动找图块）。
-    /// <para>用盲检 OCR 文本 + QR 解码反向匹配图纸 marks 的 View 字段：
-    /// 盲检到「服务热线」→ 找图纸 marks 里 text 含「服务热线」的 → 取其 View → 推断 view=Side。
-    /// 唯一视图 → 返回该 MarkView；0 个或多冲突 → 返回 null（降级页面级）。</para>
-    /// </summary>
-    public static MarkView? InferViewFromBlind(IReadOnlyList<DrawingMark> marks, JsonElement? observeDoc)
-    {
-        if (observeDoc is not { ValueKind: JsonValueKind.Object } obs) return null;
-
-        // 身份视图（型号码 / QR）：最高优先级锚点。实物型号代码（如 YCWA15NCWQ）几乎只印在
-        // 铭牌等固定面，且其文本与图纸 marks 的 Text 精确对应 → 可可靠锚定视图，不受多视图
-        // 文本冲突影响。R1（2026-09-14）：优先于普通文本匹配，消除「多视图冲突→返回 null」失效。
-        var identityViews = new HashSet<MarkView>();
-        // 普通文本视图：盲检文本恰好命中某视图 mark 的 Text（弱信号，可能跨多视图冲突）
-        var genericViews = new HashSet<MarkView>();
-
-        void Consider(DrawingMark m)
-        {
-            if (m.View == MarkView.Unspecified) return;
-            if (string.IsNullOrEmpty(m.Text)) return;
-            (m.Type == MarkType.Qr || ModelCodeLike(m.Text) ? identityViews : genericViews).Add(m.View);
-        }
-
-        // 1. 盲检 OCR 文本反向匹配 marks 的 Text 字段
-        if (obs.TryGetProperty("texts", out var bts) && bts.ValueKind == JsonValueKind.Array)
-        {
-            foreach (var t in bts.EnumerateArray())
-            {
-                if (t.ValueKind != JsonValueKind.Object) continue;
-                if (!t.TryGetProperty("text", out var tx) || tx.ValueKind != JsonValueKind.String) continue;
-                var text = tx.GetString() ?? "";
-                if (text.Length == 0) continue;
-                foreach (var m in marks)
-                {
-                    if (m.View == MarkView.Unspecified) continue;
-                    if (string.IsNullOrEmpty(m.Text)) continue;
-                    // 模糊匹配：盲检文本包含 mark 的 Text，或 mark 的 Text 包含盲检文本
-                    if (text.Contains(m.Text, StringComparison.OrdinalIgnoreCase) ||
-                        (m.Text.Length > 2 && m.Text.Contains(text, StringComparison.OrdinalIgnoreCase)))
-                    {
-                        Consider(m);
-                    }
-                }
-            }
-        }
-
-        // 2. 盲检 QR 解码反向匹配 marks 的 Qr 类型 → 身份锚点
-        if (obs.TryGetProperty("codes", out var codes) && codes.ValueKind == JsonValueKind.Array)
-        {
-            foreach (var c in codes.EnumerateArray())
-            {
-                if (c.ValueKind != JsonValueKind.Object) continue;
-                if (!c.TryGetProperty("data", out var d) || d.ValueKind != JsonValueKind.String) continue;
-                var data = d.GetString() ?? "";
-                if (data.Length == 0) continue;
-                foreach (var m in marks)
-                {
-                    if (m.Type != MarkType.Qr) continue;
-                    if (m.View == MarkView.Unspecified) continue;
-                    // QR 命中：照片上有码 + 图纸声明了 QR mark → 取该 mark 的 View（身份锚点）
-                    identityViews.Add(m.View);
-                }
-            }
-        }
-
-        // 3. 优先级解析：身份锚点唯一 → 直接返回（即使与普通文本冲突）；
-        //    否则普通文本唯一 → 返回；否则 0 个或多冲突 → null（降级页面级）
-        if (identityViews.Count == 1) return identityViews.First();
-        if (genericViews.Count == 1) return genericViews.First();
-        return null;
-    }
-
-    /// <summary>是否像产品型号代码：字母+数字混合、长度≥6（如 YCWA15NCWQ）。用于 R1 身份锚点识别。</summary>
-    private static bool ModelCodeLike(string? s)
-    {
-        if (string.IsNullOrWhiteSpace(s) || s.Length < 6) return false;
-        int letters = 0, digits = 0;
-        foreach (var ch in s)
-        {
-            if (char.IsLetter(ch)) letters++;
-            else if (char.IsDigit(ch)) digits++;
-        }
-        return letters >= 2 && digits >= 1 && (digits >= 2 || s.Contains('-'));
-    }
-
     // ---------------- 仿射配准（Stage 4 真正几何配准） ----------------
+    // 【2026-11-24 旧规则清理】已删除 InferViewFromBlind + 私有 ModelCodeLike：
+    // 该"文本巧合匹配器"在 BlockMatcher 接管视图推断后即无调用方（全仓 0 引用，仅注释提及），
+    // 视图推断统一由 Decision/BlockMatcher.InferView 提供。
 
     /// <summary>
     /// 基于对象的仿射配准：用盲检到的文本/QR 位置与图纸 marks 位置建立点对，

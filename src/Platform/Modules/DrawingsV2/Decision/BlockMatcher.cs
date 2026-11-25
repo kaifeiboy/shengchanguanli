@@ -14,7 +14,7 @@ namespace Platform.Modules.DrawingsV2.Decision;
 ///
 /// 特征级找图块（设计 §5 · Phase 2 / 偏差 B1+B3）。
 ///
-/// <para>【替代对象】脆弱的 <see cref="MarkVerifier.InferViewFromBlind"/>——一个"文本巧合匹配器"：
+/// <para>【替代对象】早期脆弱的"文本巧合匹配器"（已于 2026-11-24 从 MarkVerifier 删除）：
 /// 盲检 OCR 文本恰好唯一命中某 mark 的 Text 才推断视图；0 命中或多视图冲突 → 返回 null → 降级整页比对。
 /// 这正是"产品照片常匹配不到真实部位"的根因。</para>
 ///
@@ -202,7 +202,7 @@ public static class BlockMatcher
         foreach (var qd in pf.QrData)
             if (s.QrExpected.Contains(Clean(qd))) { reasons.Add("QR内容参考(设计§7：不计分)"); break; }
 
-        // 3) 固定文本命中（清洗后子串语义，复刻旧 InferViewFromBlind 的双向包含匹配）
+        // 3) 固定文本命中（清洗后子串语义，双向包含匹配）
         var textHits = 0;
         foreach (var vt in s.Texts)
         {
