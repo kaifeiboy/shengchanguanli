@@ -36,7 +36,19 @@ TEXT_PAD_MIN = 64
 TEXT_PAD_RATIO = 0.25
 # 强放大：最短边放大到该值再 OCR（比整图盲 OCR 更激进，召回小字）
 REOCR_MIN_SIDE = 240.0
-REOCR_UPSCALE_MAX = 6.0
+# 【m3.2 2026-11-25】放大上限 6 → 3：实测 0.30/0.60 两轮下 6 与 3 的命中结果**完全相同**
+#   （12 照片 26 红区域 + 50 条历史救回案例全量复核，0 例损失），但 canvas 像素随 s² 增长，
+#   6 倍放大是「小区域被放大到 1440px」的主要成本来源。
+REOCR_UPSCALE_MAX = 3.0
+# 【m3.2 2026-11-25】canvas 长边上限：OCR 耗时 ∝ canvas 像素，而落点框可能被仿射放大成
+#   病态尺寸（实测 rec1922 出现 4608×3097，单区域 31.9s，最坏 97.6s，是「单张 72s」的真凶）。
+#   封顶 2400 实测：该区域 31.9→20.1s 且仍命中；封顶 1600 会丢（rec1793 的 AC-N 救不回），
+#   故取 2400。只对超出者降采样（未超出的区域完全不受影响，故小字召回能力不变）。
+CANVAS_MAX_SIDE = 2400
+# 降噪参数：7,21 → 5,15（templateWindowSize, searchWindowSize）。
+#   实测 26 区域 + 50 救回案例：命中结果 0 差异，降噪耗时省约 40%（占重 OCR 总耗时 58%）。
+DENOISE_H = 5
+DENOISE_SEARCH = 15
 # OCR 置信下限：低于此的结果不采信（与 observe/text.MIN_CONF=0.50 一致）
 MIN_CONF = 0.50
 
@@ -61,7 +73,7 @@ def _reocr_region(bgr: np.ndarray, nb: list) -> list:
 
     # 降噪：激光标记低对比 + 外壳纹理噪声（fastNlMeansDenoisingColored 对彩色小丝印稳）
     try:
-        den = cv2.fastNlMeansDenoisingColored(crop, None, 10, 10, 7, 21)
+        den = cv2.fastNlMeansDenoisingColored(crop, None, 10, 10, DENOISE_H, DENOISE_SEARCH)
     except Exception:
         den = crop
 
@@ -77,24 +89,32 @@ def _reocr_region(bgr: np.ndarray, nb: list) -> list:
         s = min(REOCR_UPSCALE_MAX, REOCR_MIN_SIDE / min_side)
         canvas = cv2.resize(canvas, None, fx=s, fy=s, interpolation=cv2.INTER_CUBIC)
 
+    # 病态大画布封顶（见 CANVAS_MAX_SIDE 注释）。k 必须并入下面的坐标反算，
+    # 否则命中框会整体缩小 k 倍、落点错位（与 2026-10-13 的 cx1/cy1 BUGFIX 同类风险）。
+    k = 1.0
+    if max(canvas.shape[:2]) > CANVAS_MAX_SIDE:
+        k = CANVAS_MAX_SIDE / float(max(canvas.shape[:2]))
+        canvas = cv2.resize(canvas, None, fx=k, fy=k, interpolation=cv2.INTER_AREA)
+    scale = s * k
+
     regions = T.detect(canvas)
     out = []
     for r in regions:
         if r.conf < MIN_CONF:
             continue
         rx0, ry0, rx1, ry1 = r.bbox
-        # 坐标映射回全局照片：canvas --/s(去放大)--> 去白边(-pad) --> + 裁剪原点(cx0,cy0)
-        # ⚠ 必须 v/(s) - pad（不能 (v-pad)/s：会把 pad 也除了 s，放大时整体偏移）
-        gx0 = (rx0 / s) - pad + cx0
-        gy0 = (ry0 / s) - pad + cy0
+        # 坐标映射回全局照片：canvas --/scale(去放大与封顶)--> 去白边(-pad) --> + 裁剪原点(cx0,cy0)
+        # ⚠ 必须 v/scale - pad（不能 (v-pad)/s：会把 pad 也除了 scale，放大时整体偏移）
+        gx0 = (rx0 / scale) - pad + cx0
+        gy0 = (ry0 / scale) - pad + cy0
         # ⚠ 2026-10-13 BUGFIX：右端原为 + cx1/+ cy1，等于把「裁剪区原点」当成了
         #   「裁剪区终点」——因为 rx1/ry1 是画布(canvas)坐标系的右下角，它对应的
         #   裁剪区坐标也应当以裁剪区原点 cx0/cy0 为基准平移。原写法使回吐框宽
         #   =(rx1/s-pad)+cx1，比真实值恰好多出裁剪区宽度(实测 AC-L 多 766px、
         #   AC-N 多 796px，两者恰好等于各自裁剪宽)。gx0/gy0 原本就是 +cx0，
         #   说明原意就是「统一 + 裁剪原点」，是右两行写错。
-        gx1 = (rx1 / s) - pad + cx0
-        gy1 = (ry1 / s) - pad + cy0
+        gx1 = (rx1 / scale) - pad + cx0
+        gy1 = (ry1 / scale) - pad + cy0
         out.append({
             "text": r.text,
                 "conf": round(r.conf, 4),
