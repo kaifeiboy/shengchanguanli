@@ -45,6 +45,16 @@ PROJECT = os.path.abspath(os.path.join(HERE, "..", "..", "..", "..", "..", "..")
 SEPARATE = os.path.join(PROJECT, "tools", "_extract_separate.py")
 PY = sys.executable
 
+# 元素唯一性判别的底层层（2026-11-25）：四个文本来源共用同一道门槛，
+# 判据与阈值推导见 element_unify.py 模块头。V2_UNIFY=off 可整体回滚。
+try:
+    from .element_unify import unify_elements
+except Exception:  # 直接以脚本方式运行（无包上下文）
+    try:
+        from element_unify import unify_elements
+    except Exception:  # pragma: no cover
+        unify_elements = None
+
 SCHEMA = "logical-blocks/1"
 ALGO = "v8.4"
 SEPARATOR = "｜"          # §0.5.3.1 命名分隔符
@@ -1160,29 +1170,19 @@ def _elements_in_block(page, bb, W, H, img_rects, ocr_on=True, meta: Optional[Di
                     "source": "outline_ocr_quad",   # 补扫来源（审计用）
                 })
 
-    # 同区 OCR 重复变体去重（2026-09-29 真实照片复验驱动）：整块 OCR 对同一物理条码/标签
-    #   常双检出为两条「归一化完全相同」的读法（如 `()NFC便捷控制` 与 `(NFC便捷控制`），
-    #   若都保留会虚增同色计数。此处仅在「_core_norm 完全相同」时合并，保留高置信一条；
-    #   ⚠ 不合并仅单字符差异（如 YCWA15NCWQ↔YCWA15NCWO 的 Q/O）——那类在 BlockTextMatcher
-    #     选块阶段用「块内变体中和」处理，避免在此处误删正确读法（提取期无照片上下文）。
-    ct_idx = [i for i in range(len(els)) if els[i].get("kind") == "curve_text"]
-    cores = [_core_norm(els[i].get("text", "")) for i in ct_idx]
-    drop = set()
-    for x in range(len(ct_idx)):
-        if ct_idx[x] in drop:
-            continue
-        for y in range(x + 1, len(ct_idx)):
-            if ct_idx[y] in drop:
-                continue
-            if cores[x] and cores[x] == cores[y]:
-                xi, yi = ct_idx[x], ct_idx[y]
-                if (els[xi].get("ocr_conf") or 0) >= (els[yi].get("ocr_conf") or 0):
-                    drop.add(yi)
-                else:
-                    drop.add(xi)
-    if drop:
-        meta["ocr_dup_variant"] = len(drop)
-        els = [cur for i, cur in enumerate(els) if i not in drop]
+    # 【2026-11-25 统一唯一性判别（底层层，取代原「同区 OCR 变体去重」补丁）】
+    #   旧实现（2026-09-29）只在「kind==curve_text 且 _core_norm 全等」时合并，等于只堵住了
+    #   四类冗余里的一类、且只对 OCR 一个来源生效：文本层 span、象限补扫、override 补录
+    #   三类来源天然绕过；包含/截断、相邻拼接残片更是完全不处理（72 的 `LOW VOLTAGE` 文本
+    #   层框实测只有 9.97pt 宽，右半被块级 OCR 读成 `LTAGE` 残片，两条并存导致同物理文字
+    #   一绿一红多计）。
+    #   现改为管线必经环节：文本元素集合定型后统一过 element_unify 的唯一性判定（R1 完全重复
+    #   / R2 包含截断 / R3 相邻残片），判据只用「规范化文本 + 页面几何 + 来源优先级」，
+    #   不含图纸白名单；R4 单字符变体仍交 BlockTextMatcher 匹配期中和（提取期无照片上下文，
+    #   删错会把真绿变假红）。阈值与推导见 element_unify.py 模块头。
+    #   ⚠ 位置必须在「屏显菜单簇转灰」之后：转灰判据依赖簇内条数 ≥8，若先去重会把簇削到
+    #     阈值以下 → 整块屏显 UI 文字转为参与元素 → 照片上永远没有 → 批量误红。
+    #     唯一性判别不改任何「聚集类」判据的输入，这是本层的一条硬约束。
 
     # 【2026-09-30 屏显菜单簇转灰】（用户拍板：66 YCWA15NCBQ 屏显 UI 标签不参与匹配）
     # 整机正视图块的 OCR 结果常混入「屏幕示意区」的 UI 菜单文字（设定/室内/节能…），
@@ -1201,6 +1201,10 @@ def _elements_in_block(page, bb, W, H, img_rects, ocr_on=True, meta: Optional[Di
     #   仅保留「非屏显网格」一侧（稀疏 <LCD_MENU_MIN_N 条）作为真实按键丝印参与匹配，屏显侧仍转灰。
     #   该兜底仅在「整块变灰」时触发，64（合并簇面积>0.25 本来就不灰）、66（无 curve_text）等不受影响。
     els = _gray_out_lcd_menu_clusters(els, rect, meta)
+
+    # 统一唯一性判别：在「屏显转灰」之后、命名之前收敛（见上方硬约束说明）
+    if unify_elements is not None:
+        els = unify_elements(els, meta, stage="block")
 
     return els
 
@@ -1545,6 +1549,11 @@ def extract_logical_blocks(pdf_path: str, page_index: int = 0,
                         "participate": 1, "source": "override_add",
                     })
                     meta["override_added"] = meta.get("override_added", 0) + 1
+            # 【2026-11-25 统一唯一性判别 · override 后二次收敛】
+            #   override_add 是第五个文本来源（人工/矢量精测补录），注入后必须再过一次同一道门，
+            #   否则「补录项与原 OCR 读法重复」会成为绕过判别的缺口。本层幂等，重复调用无副作用。
+            if unify_elements is not None and (add_elements or drop_norms or replace_pairs):
+                els = unify_elements(els, meta, stage="override")
             # 阅读序：从上到下、从左到右
             parts = [e for e in els if e["participate"] == 1 and e["text"]]
             parts.sort(key=lambda e: (e["bbox_norm"][1] if e["bbox_norm"] else 9,
