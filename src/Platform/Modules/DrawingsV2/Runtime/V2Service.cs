@@ -631,12 +631,18 @@ public sealed class V2Service
     {
         var top = mr.Top;
         if (top is null || top.Elements.Count == 0) return;
-        // 块匹配良好才信任映射落点：以「参与判定的文本元素（绿+红，不含灰色 d 类/说明性跳过）」
-        // 为准，要求绿数 ≥ 参与元素数的 2/3 且至少 2 个绿。1721 实测 5 绿 / 1 红（11 灰为 d 类不参与），
-        // 5 ≥ max(2, 6*2/3=4) → 通过；整块都对不上的块（绿<红）则不信任映射、跳过重 OCR。
+        // 信任映射落点的最低门槛：以「参与判定的文本元素（绿+红，不含灰色 d 类/说明性跳过）」
+        // 为准，要求绿数 ≥ 参与元素数的 1/3 且至少 2 个绿。
+        // 【m3.0 门槛放宽 2026-11-25】原 2/3 门槛（1721 5绿1红通过）过严：#1887 实测 4绿5红
+        // （part=9，需 ≥6）被挡，重 OCR 根本不跑 → 地暖阀/竖排 AC 的缺标红无法纠正。
+        // 放宽到 1/3：4绿5红 → 4≥max(2,9/3=3) 通过；整块对不上（绿<2 或绿<part/3）仍跳过。
+        // 安全性不依赖本门槛：翻绿另需 conf≥0.50 + ReOcrHit 严格分段判据（AC-L/AC-N 编辑距离
+        // =1 的邻居互判已被分段精确相等挡住，实测 rec1809/1793/1760），且检出框采纳受
+        // ReOcrAdoptRadius=2.0 距离约束。离线复现 #1887：B280001/13.5Z 仍红（符合"序列号/尺寸
+        // 标线本就该红"口径），地暖阀(conf .72)+AC-L(.78)+AC-N(.77) 翻绿，无误翻绿。
         int part = top.NGreen + top.NRed;
         if (part == 0) return;
-        if (top.NGreen < Math.Max(2, part * 2 / 3)) return;
+        if (top.NGreen < Math.Max(2, part / 3)) return;
 
         var reds = top.Elements
             .Where(e => e.Color == BlockTextMatcher.Red && e.PhotoNorm is { Length: 4 })
