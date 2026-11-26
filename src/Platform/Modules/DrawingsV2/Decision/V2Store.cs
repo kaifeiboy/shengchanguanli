@@ -2009,7 +2009,14 @@ FROM v2_compare_records WHERE session_id=$sid ORDER BY id";
     /// 实测 26 红区域 + 50 条历史救回案例：命中结果 0 差异，端到端 52.1s→23.4s（-55%）。
     /// 检出状态门控经实测否决（28 区域仅能跳过 2 个，收益不足，不改判定链路）。
     /// 重 OCR 检出集可能变化 → bump 让 M1 缓存回放旧结论失效。</para></summary>
-    public const string DecisionVersion = "m3.2-reocr-cost";
+    /// <para>【2026-11-26 m3.3】纯英文多词有效性窄口径放行（logical_blocks.py）：
+    /// 旧「英文词≥4位」只收整串，带空格的 `LOW VOLTAGE` 被判噪声 → 图纸侧漏提、
+    /// 照片侧读成无空格 `LOWVOLTAGE` 后变假黄（#1952 实证）。新规则仅放行「每个单词≥3字母、
+    /// 仅字母与空格、至少两词」的纯英文词组，不放行 `A B`/`13.5 Z`。
+    /// 形近误读 `LOW WOLTAGE` 由 50/51/67 的 override replace_elements 定向纠正。
+    /// 全库 21 张提取回归：新增 4 张真实 LOW VOLTAGE + pid51 误读读法纠正，其余 16 张零变化。
+    /// 图纸元素集变化 → bump 让 M1 缓存回放旧结论失效。</para></summary>
+    public const string DecisionVersion = "m3.3-multword-en";
 
     // ---------------- 逻辑图块仓储（P2 · 方案 §4） ----------------
 
