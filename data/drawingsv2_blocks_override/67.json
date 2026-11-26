@@ -1,0 +1,68 @@
+{
+  "note": "restore original",
+  "saved_at": "2026-09-30 14:19:15",
+  "algo": "manual-block-review/1",
+  "blocks": [
+    {
+      "norm": [
+        0.443753,
+        0.484034,
+        0.275249,
+        0.353845
+      ],
+      "name": "YCTA113CGQ\uFF5CQHS94\uFF5C100095\uFF5CXXXXXXX\uFF5CC-XXXX-0XXXXX"
+    },
+    {
+      "norm": [
+        0.057007,
+        0.161345,
+        0.256532,
+        0.35079
+      ],
+      "name": "YORK"
+    },
+    {
+      "norm": [
+        0.443753,
+        0.161345,
+        0.275249,
+        0.322689
+      ],
+      "name": "YORK\uFF5C\u7EA6\u514B\u5F69\u5C4F\u96C6\u63A7\u5668\uFF5Ca\uFF5C\u578B\u53F7\uFF1AYCTA113CGQ\uFF5C\u7535\u6E90\uFF1A220V-50Hz\uFF5CCMIIT ID:25J378KW2152\uFF5Cb\uFF5C\u9752\u5C9B\u6C5F\u68EE\u81EA\u63A7\u7A7A\u8C03\u6709\u9650\u516C\u53F8\uFF5C\u4E2D\u56FD\u5236\u9020\uFF5CRS485\uFF5C\u7981\u6B62\u5F3A\u7535"
+    },
+    {
+      "norm": [
+        0.02304,
+        0.52437,
+        0.290499,
+        0.232202
+      ],
+      "has_marking": 0
+    },
+    {
+      "norm": [
+        0.305226,
+        0.161345,
+        0.13696,
+        0.35079
+      ],
+      "has_marking": 0
+    },
+    {
+      "norm": [
+        0.089739,
+        0.040336,
+        0.2238,
+        0.12437
+      ],
+      "has_marking": 0
+    }
+  ],
+  "replace_elements": [
+    {
+      "find": "LOW WOLTAGE",
+      "text": "LOW VOLTAGE"
+    }
+  ],
+  "_replace_note_20261126": "块级 OCR 读 LOW WOLTAGE(conf 0.848)，独立 6x 渲染 OCR 确认图纸原文为 LOW VOLTAGE(conf 0.833)；按形近误读改写。"
+}

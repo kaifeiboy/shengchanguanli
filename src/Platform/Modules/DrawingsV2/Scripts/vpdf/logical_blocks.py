@@ -322,6 +322,13 @@ def classify_text(t: str, ctx: Optional["PageTextCtx"] = None,
 #    以免误杀真实打标内容（宁黄勿漏）。
 _ILLEGAL_CHARS = set("+'`~*&%$#@!?<>{}[]|\\^")
 
+# 【2026-11-26 窄口径放行】纯英文多词打标（如 `LOW VOLTAGE`）：
+#   旧规则只接受 `[A-Za-z]{4,}` 整串，带空格的英文词组一律判噪声 → 图纸侧漏提、
+#   照片侧读成无空格的 `LOWVOLTAGE` 后变假黄（#1952 实证）。
+#   放行条件刻意收窄：每个单词均 ≥3 个字母、仅字母与空格、至少两个词。
+#   不放行 `A B`（单字母位号）、`13.5 Z`（尺寸/序号）、`AC-L`（由下方端子分支处理）。
+_MULTI_WORD_EN_RE = re.compile(r"^[A-Za-z]{3,}(?: +[A-Za-z]{3,})+$")
+
 
 def _is_valid_marking(t: str) -> bool:
     """OCR 来源文本是否算【有效打标内容】。"""
@@ -347,6 +354,8 @@ def _is_valid_marking(t: str) -> bool:
         return True                                    # 结构化编码（02-HYXC-VH01GZ）
     if re.fullmatch(r"[A-Za-z]{4,}", s):
         return True                                    # 英文词 ≥4 位：保守保留（宁黄勿漏）
+    if _MULTI_WORD_EN_RE.fullmatch(s):
+        return True                                    # 纯英文多词：每词≥3字母（LOW VOLTAGE）
     # 端子/位号标识：字母+分隔符+字母（或字母数字），如 AC-L / AC-N / L-N / S1-N。
     # 【2026-10-12 用户指正实证】此前这类真实打标内容被「结构化编码需 len≥5」与
     # 「纯字母≤3位判噪声」两条夹击中判 False → 图上有字却永不参与对比。
