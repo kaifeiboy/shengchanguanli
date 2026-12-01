@@ -3861,8 +3861,11 @@ async function dhDoQuery(){
 }
 
 // 图片 URL：单 Sheet 汇总表，只需 row（file/sheet 服务端忽略）
+// v 取**数据版本号**（不是每次刷新都变的随机数）：版本不变 → 浏览器直接命中本地缓存（零请求），
+// 任何写操作后版本变化 → URL 随之变化 → 自动取新图。无版本号时退回页面 nonce，保持"绝不吃陈旧缓存"。
 function dhImgUrl(row, i, thumb){
-  return dhAPI('image?row=' + row + '&i=' + (i||0) + (thumb ? '&thumb=true' : '') + '&v=' + dhPageNonce);
+  const v = dhVersion || dhPageNonce;
+  return dhAPI('image?row=' + row + '&i=' + (i||0) + (thumb ? '&thumb=true' : '') + '&v=' + encodeURIComponent(v));
 }
 
 function dhRenderQueryResult(box, r){
@@ -4820,8 +4823,8 @@ function dhPageBatch(){
       <div class="empty" id="dhBHelpBox" style="display:none;text-align:left;font-size:12px;background:#f8fafc;border-radius:10px;padding:10px;margin-bottom:10px;">
         模板为 .xlsx，单表「不良履历」8 列固定：日期｜线别｜型号｜问题原因｜数量｜发生工程｜不良图片｜处理方式。<br/>
         ① 数据从第 2 行开始填，日期格式支持 <b>2026.8.7 / 2026-8-7 / 2026/8/7</b>（自动标准化为标准日期）；<br/>
-        ② 「不良图片」列可在模板中插入图片（仅 .xlsx 支持），每行图片将随行入库；<br/>
-        ③ 上传 .xls 也可（不含图片）；日期+型号 必填，非法行自动跳过并提示；<br/>
+        ② 「不良图片」列可在模板中插入图片（.xls / .xlsx <b>均支持</b>，图片随行入库）；<br/>
+        ③ 上传 .xls / .xlsx 均可；日期+型号 必填，非法行自动跳过并提示；<br/>
         ④ ⚠️ 若上传文件含 <b>SMT</b> 工作表，SMT 数据将<b>自动舍弃</b>，仅并入非 SMT 数据；<br/>
         ⑤ 所有数据并入「不良履历汇总」单工作簿并按日期排序，缺失月份无需单独建表。
       </div>
@@ -4851,6 +4854,7 @@ async function dhBatchPreviewFile(){
     let html = `<div class="card" style="padding:14px;">
       <h3 style="font-size:15px;">📋 解析预览（共 ${rows.length} 行，有效 ${validN} 行）</h3>`;
     if (r.droppedSmt > 0) html += `<div class="meta-line" style="color:var(--warn);">⚠️ 文件含 SMT 工作表数据 ${r.droppedSmt} 行，将自动舍弃（不并入汇总）</div>`;
+    (r.errors || []).filter(x => !x.row).forEach(x => { html += `<div class="meta-line" style="color:var(--warn);">⚠️ ${esc(x.error)}</div>`; });
     rows.forEach(p => {
       const bad = p.valid ? '' : ' style="color:var(--bad);"';
       html += `<div class="meta-line" ${bad}>行${p.row}｜${esc(p.date||'-')}｜${esc(p.model||'-')}${p.line ? '｜' + esc(p.line) : ''}${p.valid ? '' : ' ❌ ' + esc(p.error||'')}</div>`;
@@ -4874,7 +4878,9 @@ async function dhBatchImport(){
       <h3 style="font-size:15px;">✅ 导入完成</h3>
       <div class="meta-line">成功 <b>${r.imported || 0}</b> 行，跳过 <b>${r.skipped || 0}</b> 行</div>`;
     if (r.droppedSmt > 0) html += `<div class="meta-line" style="color:var(--warn);">已自动舍弃 SMT 工作表数据 ${r.droppedSmt} 行</div>`;
-    if((r.errors||[]).length) html += `<div class="meta-line" style="color:var(--warn);">${r.errors.map(e=>'行'+e.row+'：'+esc(e.error)).join('；')}</div>`;
+    (r.errors || []).filter(x => !x.row).forEach(x => { html += `<div class="meta-line" style="color:var(--warn);">⚠️ ${esc(x.error)}</div>`; });
+    const rowErrs = (r.errors || []).filter(x => x.row);
+    if(rowErrs.length) html += `<div class="meta-line" style="color:var(--warn);">${rowErrs.map(e=>'行'+e.row+'：'+esc(e.error)).join('；')}</div>`;
     html += `</div>`;
     box.innerHTML = html;
     toast('导入成功 ' + (r.imported||0) + ' 行');

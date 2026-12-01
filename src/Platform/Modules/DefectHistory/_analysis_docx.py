@@ -1,6 +1,10 @@
 # -*- coding: utf-8 -*-
-"""生成 docx 分析报告：A4 竖向，标题 + 柱状图（图片）+ 数据明细（原生可编辑表格）+ 底部图例。
-数据表用 python-docx 原生表格 → 用户可直接编辑；A4 竖向可直接打印。"""
+"""生成 docx 分析报告：A4 竖向，标题 + 柱状图（图片）+ 数据明细（原生可编辑表格）。
+数据表用 python-docx 原生表格 → 用户可直接编辑；A4 竖向可直接打印。
+
+模板策略（2026-10-31 定为标准）：**模板一律代码内定义 / 内存组装**，磁盘上不存任何
+.docx/.xlsx/.pdf 模板文件（公司加密策略会把写入过的 Office/PDF 变成 00005b00e58b8765 死档）。
+详见下方「基础模板（标准实现）」小节。"""
 import io, os
 import matplotlib
 matplotlib.use("Agg")
@@ -14,6 +18,158 @@ from docx.oxml.ns import qn
 from docx.oxml import OxmlElement
 
 _FONT_REGISTERED = False
+
+# ---------------------------------------------------------------- 基础模板（标准实现）
+# 【2026-10-31 定稿：模板一律"代码内定义/内存组装"，不依赖任何 Office 格式的模板文件】
+#
+# 背景：公司加密策略会把**写入过的 Office/PDF 文件**加密成 00005b00e58b8765，永久不可读。
+# python-docx 1.2.0 的 Document() 固定打开 site-packages\docx\templates\default.docx
+# （该文件已被加密）→ 直接抛 PackageNotFoundError。
+# 但同目录下的 default-docx-template\ **部件目录**（纯 XML/JPEG）仍完好，且它才是
+# 官方构建 default.docx 的原料（含 theme/styles/numbering/settings/docProps 全套）。
+#
+# 因此标准做法分两层，且**永不读取 default.docx**：
+#   ① 首选：把 default-docx-template\ 的部件在内存里 zip 成包 → 与官方 Document() 同源同样式；
+#   ② 兜底：内置最小 OOXML 包（全部写在代码里，零外部文件依赖），保证任何环境都能出文档。
+# 新增报告/模板一律照此办理：要么代码内定义，要么用非 Office 格式（JSON/Python 常量）承载。
+import zipfile
+
+_CT_XML = (
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+    '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+    '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+    '<Default Extension="xml" ContentType="application/xml"/>'
+    '<Default Extension="png" ContentType="image/png"/>'
+    '<Default Extension="jpeg" ContentType="image/jpeg"/>'
+    '<Default Extension="jpg" ContentType="image/jpeg"/>'
+    '<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>'
+    '<Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>'
+    '</Types>'
+)
+
+_RELS_XML = (
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+    '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+    '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>'
+    '</Relationships>'
+)
+
+_DOC_RELS_XML = (
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+    '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+    '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>'
+    '</Relationships>'
+)
+
+_DOC_XML = (
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+    '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+    '<w:body>'
+    '<w:sectPr><w:pgSz w:w="11906" w:h="16838"/>'
+    '<w:pgMar w:top="1134" w:right="1134" w:bottom="1134" w:left="1134" w:header="720" w:footer="720" w:gutter="0"/>'
+    '</w:sectPr>'
+    '</w:body></w:document>'
+)
+
+_STYLES_XML = (
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+    '<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+    '<w:docDefaults><w:rPrDefault><w:rPr>'
+    '<w:rFonts w:ascii="Calibri" w:eastAsia="微软雅黑" w:hAnsi="Calibri" w:cs="Calibri"/>'
+    '<w:sz w:val="21"/><w:szCs w:val="21"/>'
+    '</w:rPr></w:rPrDefault>'
+    '<w:pPrDefault><w:pPr><w:spacing w:after="0" w:line="240" w:lineRule="auto"/></w:pPr></w:pPrDefault>'
+    '</w:docDefaults>'
+    '<w:style w:type="paragraph" w:default="1" w:styleId="Normal">'
+    '<w:name w:val="Normal"/><w:qFormat/></w:style>'
+    '<w:style w:type="table" w:default="1" w:styleId="TableNormal">'
+    '<w:name w:val="Normal Table"/><w:tblPr><w:tblCellMar>'
+    '<w:top w:w="0" w:type="dxa"/><w:left w:w="108" w:type="dxa"/>'
+    '<w:bottom w:w="0" w:type="dxa"/><w:right w:w="108" w:type="dxa"/>'
+    '</w:tblCellMar></w:tblPr></w:style>'
+    '<w:style w:type="table" w:styleId="TableGrid">'
+    '<w:name w:val="Table Grid"/><w:tblPr><w:tblBorders>'
+    '<w:top w:val="single" w:sz="4" w:space="0" w:color="auto"/>'
+    '<w:left w:val="single" w:sz="4" w:space="0" w:color="auto"/>'
+    '<w:bottom w:val="single" w:sz="4" w:space="0" w:color="auto"/>'
+    '<w:right w:val="single" w:sz="4" w:space="0" w:color="auto"/>'
+    '<w:insideH w:val="single" w:sz="4" w:space="0" w:color="auto"/>'
+    '<w:insideV w:val="single" w:sz="4" w:space="0" w:color="auto"/>'
+    '</w:tblBorders></w:tblPr></w:style>'
+    '</w:styles>'
+)
+
+# 已加密模板的文件头（公司加密策略）
+_ENC_HEAD = b"\x00\x00[\x00\xe5\x8b\x87e"
+
+_BUILTIN_PKG = None
+_LIB_PKG = None
+_OPEN_SOURCE = {"mode": ""}      # 便于测试/审计：记录本次用的是哪一层
+
+
+def _builtin_package():
+    """兜底层：内置最小 OOXML 包（零外部依赖）。"""
+    global _BUILTIN_PKG
+    if _BUILTIN_PKG is None:
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+            z.writestr("[Content_Types].xml", _CT_XML)
+            z.writestr("_rels/.rels", _RELS_XML)
+            z.writestr("word/document.xml", _DOC_XML)
+            z.writestr("word/_rels/document.xml.rels", _DOC_RELS_XML)
+            z.writestr("word/styles.xml", _STYLES_XML)
+        _BUILTIN_PKG = buf.getvalue()
+    return io.BytesIO(_BUILTIN_PKG)
+
+
+def _template_parts_dir():
+    """python-docx 发行包内 default-docx-template 部件目录（官方 default.docx 的原料）。"""
+    import docx as _docx
+    return os.path.join(os.path.dirname(_docx.__file__), "templates", "default-docx-template")
+
+
+def _library_package():
+    """首选层：把官方部件目录在内存里组装成 .docx 包（不读 default.docx）。
+    任一必需部件缺失/不可读/已被加密 → 抛异常，由 _open_document 回落到内置包。"""
+    global _LIB_PKG
+    if _LIB_PKG is not None:
+        return io.BytesIO(_LIB_PKG)
+    d = _template_parts_dir()
+    if not os.path.isdir(d):
+        raise FileNotFoundError("模板部件目录不存在: %s" % d)
+    required = ["[Content_Types].xml", "_rels/.rels", "word/document.xml", "word/styles.xml"]
+    for rel in required:
+        p = os.path.join(d, rel)
+        if not os.path.isfile(p):
+            raise FileNotFoundError("缺少必需部件: %s" % rel)
+        with open(p, "rb") as f:
+            if f.read(8) == _ENC_HEAD:
+                raise ValueError("模板部件已被加密: %s" % rel)
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        for root, _dirs, files in os.walk(d):
+            for fn in files:
+                p = os.path.join(root, fn)
+                arc = os.path.relpath(p, d).replace("\\", "/")
+                with open(p, "rb") as f:
+                    data = f.read()
+                if data[:8] == _ENC_HEAD:      # 个别部件被加密 → 整包回落，避免半残文档
+                    raise ValueError("模板部件已被加密: %s" % arc)
+                z.writestr(arc, data)
+    _LIB_PKG = buf.getvalue()
+    return io.BytesIO(_LIB_PKG)
+
+
+def _open_document():
+    """标准入口：① 官方部件目录内存组装 → ② 内置最小包兜底。**永不打开 default.docx**。"""
+    try:
+        doc = Document(_library_package())
+        _OPEN_SOURCE["mode"] = "library-parts"
+        return doc
+    except Exception:
+        doc = Document(_builtin_package())
+        _OPEN_SOURCE["mode"] = "builtin"
+        return doc
 
 
 def _register_zh_font():
@@ -104,7 +260,8 @@ def _render_chart_png(title, lines, models, data):
         for m in items:
             rows += len(_wrap_label(m, 10).split("\n"))
         per_line.append(max(1, rows))
-    max_rows = max(per_line)
+    # 该月无 IPQC/QA 记录时 lines 为空，max([]) 会抛 ValueError（2026-10-31 修）
+    max_rows = max(per_line) if per_line else 1
     ax2 = fig.add_axes((0.10, 0.02, 0.85, 0.34))
     ax2.set_xlim(-0.5, n - 0.5)
     ax2.set_ylim(-0.3, max_rows + 0.6)
@@ -144,8 +301,16 @@ def _set_cell_bg(cell, hexcolor):
 
 
 def _write_analysis_docx(out, title, lines, models, data):
-    """生成 docx：A4 竖向，标题 + 柱状图 + 可编辑数据表 + 底部图例。"""
-    doc = Document()
+    """生成 docx：A4 竖向，标题 + 柱状图 + 可编辑数据表。"""
+    doc = _open_document()
+    # 文档属性（Word「文件-信息」里的标题/作者，便于归档检索）
+    try:
+        cp = doc.core_properties
+        cp.title = title
+        cp.author = "不良履历质量分析"
+        cp.comments = "自动生成：不良履历模块（数据源=最新数据库）"
+    except Exception:
+        pass
     # A4 竖向 + 页边距
     sec = doc.sections[0]
     sec.page_width = Cm(21.0)

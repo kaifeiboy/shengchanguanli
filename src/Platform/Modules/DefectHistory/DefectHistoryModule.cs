@@ -20,6 +20,8 @@ public class DefectHistoryModule : IModule
     public void RegisterServices(IServiceCollection services)
     {
         services.AddSingleton<DefectHistoryService>();
+        // 只读对外契约：其它模块注入 IDefectHistoryReader 即可，不接触写方法与数据文件
+        services.AddSingleton<IDefectHistoryReader>(sp => sp.GetRequiredService<DefectHistoryService>());
         services.AddHostedService<DefectAnalysisWorker>();
     }
 
@@ -57,15 +59,17 @@ public class DefectHistoryModule : IModule
             return Safe(() => Results.Ok(s.Batch(file, preview)));
         });
 
-        // 删除一条（按数据行索引；file/sheet 兼容保留）
+        // 删除一条（优先 rowKey + version 强一致；未给 rowKey 时按数据行索引 row）
         g.MapPost("/delete", (JsonElement body, DefectHistoryService s) =>
         {
             var file = TryGetString(body, "file");
             var sheet = TryGetString(body, "sheet");
             var row = TryGetInt(body, "row");
-            if (row < 0)
-                return Results.BadRequest(new { error = "row 参数不合法" });
-            return Safe(() => Results.Ok(s.Delete(file, sheet, row)));
+            var rowKey = TryGetString(body, "rowKey");
+            var version = TryGetString(body, "version");
+            if (row < 0 && string.IsNullOrWhiteSpace(rowKey))
+                return Results.BadRequest(new { error = "row / rowKey 需至少提供一个" });
+            return Safe(() => Results.Ok(s.Delete(file, sheet, row, rowKey, version)));
         });
 
         // 批量删除（一次写入删多行，body: {rows:[3,5,7]}；内部降序+图位移，杜绝误删）
@@ -77,10 +81,11 @@ public class DefectHistoryModule : IModule
 
         // 不良图片（某行第 i 张；thumb=true|1 返回缩略图；成功=private max-age=3600，失败=no-store）
         g.MapGet("/image", (HttpContext ctx, [FromQuery] string? file, [FromQuery] string? sheet,
-            [FromQuery] int row, [FromQuery] int i, [FromQuery] string? thumb, DefectHistoryService s) =>
+            [FromQuery] int row, [FromQuery] int i, [FromQuery] string? thumb, [FromQuery] string? v,
+            DefectHistoryService s) =>
         {
             var isThumb = thumb == "1" || string.Equals(thumb, "true", StringComparison.OrdinalIgnoreCase);
-            return s.Image(ctx, file, sheet, row, i, isThumb);
+            return s.Image(ctx, file, sheet, row, i, isThumb, v);
         });
 
         // 导出（full=true|1 全量；否则按 model[&month] 查询结果；表头+框线+图片锚定）
@@ -105,6 +110,61 @@ public class DefectHistoryModule : IModule
         // 最新自动分析状态（每月 2 号生成上月全型号报告）
         g.MapGet("/analysis/status", (DefectHistoryService s) =>
             Safe(() => Results.Ok(s.AnalysisStatus())));
+
+        // ============ 只读对外接口 v1（供其它模块/外部应用接入） ============
+        // 只读：不提供任何写端点；返回结构与上方的内部端点一致，便于同一套解析逻辑。
+        // 与内部接口分开版本化，后续内部接口调整不打断外部接入方。
+        var v1 = app.MapGroup("/api/defecthistory/v1");
+
+        v1.MapGet("/meta", (IDefectHistoryReader r) =>
+            Safe(() => Results.Ok(r.Meta())));
+
+        // 分页查询：?model=&month=YYYY-MM&limit=100&offset=0（limit 上限 1000）
+        v1.MapGet("/records", ([FromQuery] string? model, [FromQuery] string? month,
+            [FromQuery] int? limit, [FromQuery] int? offset, IDefectHistoryReader r) =>
+            Safe(() => Results.Ok(r.QueryPage(model, month, limit ?? 100, offset ?? 0))));
+
+        // 单条（稳定 uid，等价前端 rowKey）
+        v1.MapGet("/records/{uid}", (string uid, IDefectHistoryReader r) =>
+            Safe(() => Results.Ok(r.GetRecord(uid))));
+
+        // 记录内第 seq 张图（?thumb=1 取缩略图）；缓存键为内容 sha256，可长缓存
+        v1.MapGet("/records/{uid}/images/{seq:int}", (HttpContext ctx, string uid, int seq,
+            [FromQuery] string? thumb, IDefectHistoryReader r) =>
+        {
+            var isThumb = thumb == "1" || string.Equals(thumb, "true", StringComparison.OrdinalIgnoreCase);
+            try
+            {
+                var (path, ct) = r.GetImage(uid, seq, isThumb);
+                // 内容寻址（缓存文件名即 sha256）→ 内容变则名字变，可长缓存 + 强 ETag + 304
+                var fi = new FileInfo(path);
+                var etag = $"\"{fi.Length:x}-{fi.LastWriteTimeUtc.Ticks:x}\"";
+                ctx.Response.Headers["ETag"] = etag;
+                ctx.Response.Headers["Last-Modified"] = fi.LastWriteTimeUtc.ToString("R");
+                ctx.Response.Headers["Cache-Control"] = "private, max-age=604800";
+                var inm = ctx.Request.Headers.IfNoneMatch.ToString();
+                if (!string.IsNullOrEmpty(inm))
+                {
+                    foreach (var raw in inm.Split(','))
+                    {
+                        var tag = raw.Trim();
+                        if (tag == "*" || tag == etag || tag == "W/" + etag)
+                            return Results.StatusCode(304);
+                    }
+                }
+                return Results.File(path, ct);
+            }
+            catch (DefectHistoryException e)
+            {
+                ctx.Response.Headers["Cache-Control"] = "no-store";
+                return Results.NotFound(new { error = e.Message });
+            }
+            catch (Exception e)
+            {
+                ctx.Response.Headers["Cache-Control"] = "no-store";
+                return Results.BadRequest(new { error = "图片读取失败，请刷新重试。", detail = e.Message });
+            }
+        });
     }
 
     private static string? TryGetString(JsonElement el, string name)
@@ -124,7 +184,9 @@ public class DefectHistoryModule : IModule
     private static IResult Safe(Func<IResult> act)
     {
         try { return act(); }
-        catch (DefectHistoryException e) { return Results.BadRequest(new { error = e.Message }); }
-        catch (Exception e) { return Results.BadRequest(new { error = "服务异常：" + e.Message }); }
+        catch (DefectHistoryException e) { return Results.BadRequest(new { error = e.Message, detail = e.Detail }); }
+        // 未预期异常（空引用/SQL 等）：给用户一句中文结论，原始异常信息只放 detail 供排查，
+        // 不再拼进 error 直接弹到 H5（2026-11-05 汉化要求）。
+        catch (Exception e) { return Results.BadRequest(new { error = "服务异常，请稍后重试；若反复出现请联系管理员。", detail = e.Message }); }
     }
 }

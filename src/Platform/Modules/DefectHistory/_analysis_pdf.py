@@ -84,10 +84,12 @@ def _render_analysis_png(title, lines, models, data, page_w_px=1240, page_h_px=1
         total = sum(group_data.get(line, {}).values())
         if total > 0:
             ax.text(i, total + y_max * 0.01, str(total), ha="center", va="bottom", fontsize=9, fontweight="bold")
-    # 图例（型号顺序）
-    handles = [plt.Rectangle((0, 0), 1, 1, color=color_of[m]) for m in models]
-    ax.legend(handles, models, loc="upper center", bbox_to_anchor=(0.5, -0.10), ncol=min(4, len(models)),
-              fontsize=8, frameon=False, title="型号图例", title_fontsize=8)
+    # 图例（型号顺序）；该月无 IPQC/QA 记录时 models 为空，matplotlib 的 ncol=0 会抛
+    # ValueError(number sections must be larger than 0)，故空集直接跳过图例（2026-10-31 修）。
+    if models:
+        handles = [plt.Rectangle((0, 0), 1, 1, color=color_of[m]) for m in models]
+        ax.legend(handles, models, loc="upper center", bbox_to_anchor=(0.5, -0.10), ncol=min(4, len(models)),
+                  fontsize=8, frameon=False, title="型号图例", title_fontsize=8)
     plt.draw()
     # 数据表（独立 axes 位置，用 fig.add_axes 手动精确控制避免重叠）
     # 隐藏坐标轴，仅渲染表格
