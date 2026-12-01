@@ -2326,10 +2326,11 @@ function openRecordViewer(id, list){
         return;
       }
       // 用历史快照的 payload 组装绘制输入；照片走同源 URL，故photoUrl 直接指向记录端点
+      // 【2026-11-24 旧规则清理】verdicts 死传参已删：drawRecordAnnotations 只用 blockMatch 画四色，
+      // 历史详情的旧 verdicts 仍由下方列表正常展示，二者互不依赖。
       const payload = {
         blockMatch: bm,
-        photoUrl: `api/drawingsv2/records/${r.id}/photo?mode=full`,
-        verdicts: d.verdicts || []
+        photoUrl: `api/drawingsv2/records/${r.id}/photo?mode=full`
       };
       const img = ov.querySelector('#recMarkImg');
       const cv  = ov.querySelector('#recMarkCanvas');
