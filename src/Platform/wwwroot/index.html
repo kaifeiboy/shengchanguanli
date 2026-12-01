@@ -1742,11 +1742,11 @@ async function submitV2(file, box){
   }catch(err){
     clearTimeout(to);
     if(err && err.name==='AbortError'){
-      box.innerHTML='<div class="empty">v2 核对超时（&gt;120 秒）<div class="meta-line" style="margin-top:8px;">可关闭「v2 引擎」开关，按原流程继续</div></div>';
+      box.innerHTML='<div class="empty">v2 核对超时（&gt;120 秒）<div class="meta-line" style="margin-top:8px;">请稍后重试，或换一张更清晰的照片</div></div>';
       return;
     }
     const raw = String((err && err.message) || err || '');
-    box.innerHTML='<div class="empty">v2 核对失败：'+esc(raw)+'<div class="meta-line" style="margin-top:8px;">可关闭「v2 引擎」开关，按原流程继续</div></div>';
+    box.innerHTML='<div class="empty">v2 核对失败：'+esc(raw)+'<div class="meta-line" style="margin-top:8px;">请稍后重试，或换一张更清晰的照片</div></div>';
   }
 }
 
@@ -1788,12 +1788,19 @@ function renderV2Result(box, r, file){
   let html = '';
   // 汇总条
   const order = ['Matched','LowConfidence','NotDetected','Missing','Wrong','Extra','NotComparable','NotApplicable','ProcessingError'];
-  const chips = order.filter(k=>cnt[k]).map(k=>
+  let chips = order.filter(k=>cnt[k]).map(k=>
     `<span style="display:inline-block;background:${bgOf(k)};border:1px solid ${colorOf(k)};color:${colorOf(k)};
       border-radius:20px;padding:4px 12px;font-size:12px;font-weight:800;margin:3px 4px 0 0;">${nameOf(k)} ${cnt[k]}</span>`).join('');
+  // 【2026-11-25 删除歧义】counts 是旧范式 verdicts 按状态聚合的计数；早期返回路径
+  // （view 门禁按逻辑图块出结论）没有 counts/verdicts，但 blockMatch 已产出四色结论。
+  // 此时原先显示「无判定项」，与 result=Matched 及下方「一致N/差异N」自相矛盾 → 删除该空态，
+  // 改为明确指向下方同源卡片。正常有 counts 的场景显示完全不变。
+  if(!chips && hasBm && !vs.length){
+    chips = '<span style="color:var(--sub);font-size:12px;">按逻辑图块命中判定 · 结论见下方「逻辑图块文本命中」卡片</span>';
+  }
   html += `<div style="margin-top:10px;">
     <div class="meta-line" style="font-size:13px;font-weight:800;">v2 比对结论</div>
-    <div style="margin-top:6px;">${chips||'<span style="color:var(--sub);font-size:12px;">无判定项</span>'}</div>
+    <div style="margin-top:6px;">${chips}</div>
     <div class="meta-line" style="margin-top:6px;font-size:11px;opacity:.7;">
       档案 #${esc(String(r.profileId||'-'))} · ${esc(r.drawingKey||'')} · 记录 #${esc(String(r.recordId||'-'))}
     </div></div>`;
