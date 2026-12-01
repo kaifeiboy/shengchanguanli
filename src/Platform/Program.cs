@@ -7,6 +7,7 @@ using Platform.Modules.DrawingsV2;
 using Platform.Modules.Unbind;
 using Platform.Modules.DefectHistory;
 using Platform.Modules.InvTail;
+using Platform.Modules.FixtureQuery;
 
 var builder = WebApplication.CreateBuilder(args);
 
@@ -29,6 +30,7 @@ registry.Register(new DrawingsV2Module());
 registry.Register(new UnbindModule());
 registry.Register(new DefectHistoryModule());
 registry.Register(new InvTailModule());
+registry.Register(new FixtureQueryModule());
 registry.RegisterServices(builder.Services);
 
 // 维修解绑模块配置：中转服务地址

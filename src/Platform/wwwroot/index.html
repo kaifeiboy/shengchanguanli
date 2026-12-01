@@ -1142,7 +1142,7 @@ function openModule(key){
 }
 
 // ---- 模块渲染器注册 ----
-const MODULE_RENDERERS = { drawingsv2: renderDrawingsModule, drawings: renderDrawingsModule, unbind: renderUnbindModule, defecthistory: renderDefectHistoryModule, invtail: renderInvTailModule };
+const MODULE_RENDERERS = { drawingsv2: renderDrawingsModule, drawings: renderDrawingsModule, unbind: renderUnbindModule, defecthistory: renderDefectHistoryModule, invtail: renderInvTailModule, fixturequery: renderFixtureQueryModule };
 
 // ---- 图纸模块渲染器 ----
 function renderDrawingsModule(){
@@ -6218,6 +6218,602 @@ function invEl(tag, a, ...rest){
 function renderInvTailModule(){
   invHomeView();
 }
+
+// ==================== 夹具查询模块（fixturequery）====================
+// 模块自有页面段：入口即列表查询页（供 ?mod=fixturequery&page=list 扫码直达）。
+// 只使用平台共享的 _ovRegister/_ovRequestClose/_navBack/esc/toast，不改动任何公共函数。
+// 本模块不含密码门禁：新增/修改/删除直接生效（按业务要求取消编辑密码管理）。
+function fqAPI(p){ return '/api/fixturequery/' + p; }
+const fq = { meta:null, page:1, size:20, total:0, items:[], formDirty:false,
+             kw:'', searched:false, timer:null, pickItems:[] };
+const FQ_OVERLAY = 'position:fixed;inset:0;background:rgba(10,15,25,.72);z-index:10010;display:flex;align-items:center;justify-content:center;padding:14px;';
+const FQ_PANEL = 'width:100%;max-width:520px;max-height:88vh;overflow:auto;background:var(--card,#fff);border:1px solid var(--line,#ddd);border-radius:14px;padding:14px 16px;box-shadow:0 10px 34px rgba(0,0,0,.32);color:var(--txt,#222);';
+const FQ_INPUT = 'width:100%;padding:10px 11px;border-radius:10px;border:1px solid var(--line,#d1d5db);font-size:15px;background:var(--card,#fff);color:var(--txt,#222);box-sizing:border-box;';
+
+// 模块自有样式：全部 .fq- 前缀，只在进入本模块时注入一次，不影响平台与其它模块。
+function fqInjectCss(){
+  if(document.getElementById('fq-style')) return;
+  const st = document.createElement('style');
+  st.id = 'fq-style';
+  st.textContent = `
+.fq-wrap{width:100%;max-width:720px;margin:0 auto;padding:0 2px 8px;}
+.fq-head{position:relative;display:flex;align-items:center;justify-content:space-between;gap:10px;color:#fff;
+  background:linear-gradient(135deg,var(--pri,#2c6feb),#5b93f5);border-radius:14px;padding:14px 14px 20px;margin:2px 0 0;}
+.fq-head > div:first-child{flex:1;min-width:0;padding-right:46px;}
+.fq-head h2{margin:0;font-size:18px;font-weight:700;letter-spacing:.3px;}
+.fq-head p{margin:4px 0 0;font-size:12px;opacity:.88;line-height:1.5;}
+/* 模块自有「更多」按钮：绝对定位避免 flex 行溢出被挤出视口；样式、DOM、弹层均在模块内部 */
+.fq-more-btn{position:absolute;right:12px;top:50%;transform:translateY(-50%);
+  display:inline-flex;align-items:center;justify-content:center;width:36px;height:36px;box-sizing:border-box;
+  border-radius:50%;background:rgba(255,255,255,.24);border:1.5px solid rgba(255,255,255,.9);
+  color:#fff;font-size:20px;font-weight:800;line-height:1;cursor:pointer;user-select:none;}
+.fq-more-btn:active{transform:translateY(-50%) scale(.93);}
+/* 搜索区结构/排版复刻参考页：上浮白卡片 + 灰底搜索框 + 两个并排筛选；粘性常驻不挤压结果区 */
+.fq-search{position:sticky;top:8px;z-index:10;margin:-16px 12px 0;background:var(--card,#fff);
+  border:1px solid var(--line,#e5e7eb);border-radius:12px;padding:12px;
+  box-shadow:0 4px 16px rgba(44,111,235,.12);}
+/* 搜索框上方的两个常驻入口：新增夹具 / 编辑记录（已从「更多」里移出） */
+.fq-actions{display:flex;gap:8px;margin-bottom:10px;}
+.fq-act-btn{flex:1;min-width:0;display:inline-flex;align-items:center;justify-content:center;gap:6px;
+  border:1px solid rgba(44,111,235,.28);background:rgba(44,111,235,.08);color:var(--pri,#2c6feb);
+  border-radius:9px;padding:9px 6px;font-size:13.5px;font-weight:650;cursor:pointer;line-height:1.2;}
+.fq-act-btn.ghost{border-color:var(--line,#e2e8f0);background:var(--card,#fff);color:var(--txt,#374151);}
+.fq-act-btn:active{transform:scale(.98);}
+.fq-searchbox{display:flex;align-items:center;gap:8px;background:rgba(107,122,138,.10);border-radius:8px;padding:10px 12px;}
+.fq-searchbox svg{flex:none;}
+.fq-searchbox input{flex:1;min-width:0;width:100%;border:none;outline:none;background:transparent;
+  font-size:15px;color:var(--txt,#1a2332);}
+.fq-searchbox input::placeholder{color:var(--sub,#6b7a8a);opacity:.85;}
+.fq-clear{flex:none;border:none;background:transparent;color:var(--sub,#6b7a8a);font-size:15px;cursor:pointer;padding:0 2px;}
+.fq-filters{display:flex;gap:8px;margin-top:10px;}
+.fq-filters select{flex:1;min-width:0;border:1px solid var(--line,#e5e7eb);border-radius:8px;padding:8px;
+  font-size:13px;background:var(--card,#fff);color:var(--txt,#374151);}
+.fq-stats{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:12px 12px 2px;font-size:12.5px;color:var(--sub,#6b7a8a);}
+.fq-stats b{color:var(--pri,#2c6feb);font-size:15px;}
+.fq-kw-tag{background:rgba(44,111,235,.10);color:var(--pri,#2c6feb);border-radius:999px;padding:3px 9px;font-size:11.5px;}
+.fq-list{padding:6px 10px 4px;}
+.fq-group{font-size:11.5px;color:var(--sub,#6b7a8a);margin:12px 3px 7px;padding-left:8px;
+  border-left:3px solid var(--pri,#2c6feb);line-height:1.4;}
+.fq-card{display:flex;gap:10px;align-items:flex-start;background:var(--card,#fff);border:1px solid var(--line,#e2e8f0);
+  border-radius:12px;padding:12px 14px;margin-bottom:9px;box-shadow:0 1px 4px rgba(0,0,0,.05);}
+.fq-card-main{flex:1;min-width:0;}
+.fq-serial{font-size:22px;font-weight:750;color:var(--pri,#2c6feb);letter-spacing:.5px;line-height:1.15;font-variant-numeric:tabular-nums;}
+.fq-model{font-size:17px;font-weight:600;color:var(--txt,#1a2332);margin-top:3px;white-space:pre-wrap;word-break:break-all;line-height:1.45;}
+.fq-muted{color:var(--sub,#6b7a8a);}
+.fq-hl{font-style:normal;background:#fde68a;color:#111827;border-radius:3px;padding:0 2px;}
+.fq-loc{font-size:11.5px;color:var(--sub,#6b7a8a);margin-top:6px;line-height:1.4;opacity:.9;}
+.fq-pager{display:flex;justify-content:center;align-items:center;gap:10px;padding:6px 10px 20px;}
+.fq-pager .btn{width:auto;padding:9px 16px;font-size:13px;}
+.fq-pager .btn:disabled{opacity:.42;cursor:default;}
+.fq-pager span{font-size:12.5px;color:var(--sub,#6b7a8a);}
+.fq-menu-grid{display:grid;gap:8px;}
+.fq-mi{display:flex;align-items:center;gap:8px;width:100%;text-align:left;border:1px solid var(--line,#e2e8f0);
+  background:var(--card,#fff);color:var(--txt,#1a2332);border-radius:10px;padding:11px 12px;font-size:14px;cursor:pointer;}
+.fq-mi:active{transform:scale(.99);background:rgba(44,111,235,.06);}
+.fq-menu-note{margin-top:10px;font-size:11.5px;color:var(--sub,#6b7a8a);line-height:1.6;}
+@media (max-width:420px){ .fq-serial{font-size:20px;} }
+`;
+  document.head.appendChild(st);
+}
+
+// 关键词高亮：先切分原始文本再逐段转义，避免 esc 后长度变化造成错位或 XSS。
+// 型号含源表内对齐空格，用户输入不带空格时按「去空格后位置映射」高亮整段。
+function fqHl(text, kw){
+  const raw = (text === null || text === undefined) ? '' : String(text);
+  const k = (kw || '').trim();
+  if(!k) return esc(raw);
+  let i = raw.toLowerCase().indexOf(k.toLowerCase()), len = k.length;
+  if(i < 0){
+    const kn = k.replace(/\s+/g, '');
+    if(!kn) return esc(raw);
+    const pos = [];
+    for(let p = 0; p < raw.length; p++){ if(!/\s/.test(raw[p])) pos.push(p); }
+    const compact = pos.map(function(p){ return raw[p]; }).join('').toLowerCase();
+    const j = compact.indexOf(kn.toLowerCase());
+    if(j < 0) return esc(raw);
+    i = pos[j]; len = pos[j + kn.length - 1] - i + 1;
+  }
+  return esc(raw.slice(0, i)) + '<em class="fq-hl">' + esc(raw.slice(i, i + len)) + '</em>' + esc(raw.slice(i + len));
+}
+
+// ---------- 首屏空态：搜索框无输入时不加载任何明细，只提示如何开始 ----------
+function fqEmptyHtml(){
+  return '<div class="empty">输入型号或序号后开始查询' +
+    '<br/><span style="font-size:12px;opacity:.72;">例如 1001 / 0001，或型号关键字（内部空格可不输）</span></div>';
+}
+function fqRenderIdle(){
+  fq.total = 0; fq.items = [];
+  const st = $('#fqStats'); if(st){ st.innerHTML = ''; st.title = ''; }
+  const pg = $('#fqPager'); if(pg) pg.innerHTML = '';
+  const box = $('#fqResult'); if(box) box.innerHTML = fqEmptyHtml();
+  const tot = $('#fqTotal');
+  if(tot) tot.textContent = (fq.meta && fq.meta.total) ? fq.meta.total : '—';
+}
+function fqResetAll(){
+  fq.kw = ''; if($('#fqQKw')) $('#fqQKw').value = '';
+  const clr = $('#fqKwClear'); if(clr) clr.style.display = 'none';
+  ['fqQSheet','fqQSection'].forEach(function(id){ if($('#'+id)) $('#'+id).value = ''; });
+  fq.size = 20; fq.page = 1;
+  fq.searched = false; fqFillSections(); fqRenderIdle();
+  toast('查询条件已重置');
+}
+function fqOnKwInput(){
+  const el = $('#fqQKw'); if(!el) return;
+  fq.kw = el.value;
+  const clr = $('#fqKwClear'); if(clr) clr.style.display = fq.kw ? '' : 'none';
+  if(fq.timer) clearTimeout(fq.timer);
+  // 关键词被清空 → 回到未查询态，不加载全量明细（用户要求首屏/空输入保持为空）
+  if(!fq.kw.trim()){ fq.searched = false; fq.page = 1; fqRenderIdle(); return; }
+  fq.timer = setTimeout(function(){ fqSearch(1); }, 260);
+}
+// 所有「显式检索」都走这里：置位 searched 后再真正请求
+function fqSearch(page){
+  fq.searched = true;
+  fqDoQuery(page || 1);
+}
+// 写操作后刷新：用户此时必然希望看到最新结果，故直接进入已检索态
+async function fqRefetch(){
+  fq.searched = true;
+  await fqDoQuery(fq.page || 1);
+}
+
+// 右上「更多」：次级工具收纳在模块自有弹层，自动接入平台弹层栈（返回/手势先关它）。
+function fqOpenMore(){
+  fq.formDirty = false;
+  const body = '<div class="fq-menu-grid">' +
+      '<button class="fq-mi" id="fqMExport">📥 导出 Excel（台账版式，无需源表）</button>' +
+      '<button class="fq-mi" id="fqMQr">📐 二维码 / 扫码直达</button>' +
+      '<button class="fq-mi" id="fqMReset">↺ 重置查询条件</button>' +
+    '</div><div class="fq-menu-note">新增夹具、编辑记录已放在搜索框上方；这里只收纳导出、二维码、重置等低频工具。</div>';
+  fqOverlay('ov-fq-more', '更多工具', body, { swipeDismiss:'down' });
+  const bind = function(id, fn){
+    const el = document.querySelector(id);
+    if(el) el.onclick = function(){ _ovRequestClose('ov-fq-more'); setTimeout(fn, 0); };
+  };
+  bind('#fqMExport', fqDoExport);
+  bind('#fqMQr', fqOpenQr);
+  bind('#fqMReset', fqResetAll);
+}
+
+function fqOverlay(id, title, bodyHtml, opts){
+  opts = opts || {};
+  const ov = document.createElement('div');
+  ov.style.cssText = FQ_OVERLAY;
+  ov.innerHTML = '<div data-ov-grip style="' + FQ_PANEL + '">' +
+    '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">' +
+      '<div style="font-weight:700;font-size:16px;">' + esc(title) + '</div>' +
+      '<button class="btn sm" id="fqOvClose">✕</button></div>' +
+    '<div id="fqOvBody">' + bodyHtml + '</div></div>';
+  document.body.appendChild(ov);
+  _ovRegister(id, ov, {
+    onClose: function(){ ov.remove(); if(opts.onClose) opts.onClose(); },
+    onBeforeClose: opts.onBeforeClose || null,
+    swipeDismiss: opts.swipeDismiss || 'none'
+  });
+  ov.querySelector('#fqOvClose').onclick = function(){ _ovRequestClose(id); };
+  ov.addEventListener('click', function(e){ if(e.target === ov) _ovRequestClose(id); });
+  return ov;
+}
+function fqGuard(){ return function(){ if(fq.formDirty){ toast('请先保存或取消本次编辑'); return false; } return true; }; }
+function fqBindDirty(ov){
+  ov.querySelectorAll('input,select,textarea').forEach(function(el){
+    el.addEventListener('input', function(){ fq.formDirty = true; });
+    el.addEventListener('change', function(){ fq.formDirty = true; });
+  });
+}
+function fqCancel(id){ fq.formDirty = false; _ovRequestClose(id); }
+
+async function fqGet(path){
+  const r = await fetch(fqAPI(path));
+  let j = {}; try { j = await r.json(); } catch(e) {}
+  if(!r.ok || j.error) throw new Error(j.error || ('请求失败（HTTP ' + r.status + '）'));
+  return j;
+}
+async function fqPost(path, body){
+  const r = await fetch(fqAPI(path), {
+    method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(body || {})
+  });
+  let j = {}; try { j = await r.json(); } catch(e) {}
+  if(!r.ok || j.error){
+    const err = new Error(j.error || ('请求失败（HTTP ' + r.status + '）'));
+    err.code = j.code || '';
+    throw err;
+  }
+  return j;
+}
+function fqErr(e){ toast((e && e.message) ? e.message : '操作失败，请重试'); }
+
+// ---------- 入口：直接渲染列表页 ----------
+function renderFixtureQueryModule(){
+  const root = $('#moduleRoot');
+  root.style.justifyContent = 'flex-start';
+  root.style.paddingTop = '6px';
+  fqInjectCss();
+  root.innerHTML =
+    '<div class="fq-wrap">' +
+      '<div class="fq-head">' +
+        '<div><h2>📐 夹具台账查询</h2>' +
+          '<p>输入型号或序号即可定位货架位置 · 共 <span id="fqTotal">—</span> 条记录</p></div>' +
+        '<div class="fq-more-btn" id="fqMoreBtn" title="更多工具">⋯</div>' +
+      '</div>' +
+      '<div class="fq-search">' +
+        '<div class="fq-actions">' +
+          '<button type="button" class="fq-act-btn" id="fqActAdd">➕ 新增夹具</button>' +
+          '<button type="button" class="fq-act-btn ghost" id="fqActEdit">✏️ 编辑记录</button>' +
+        '</div>' +
+        '<div class="fq-searchbox">' +
+          '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="var(--sub,#6b7a8a)" stroke-width="2" style="flex:none;">' +
+            '<circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/></svg>' +
+          '<input id="fqQKw" type="search" placeholder="输入型号（如 FD01）或序号（如 0001）" autocomplete="off" />' +
+          '<button class="fq-clear" id="fqKwClear" title="清空" style="display:none;">✕</button>' +
+        '</div>' +
+        '<div class="fq-filters">' +
+          '<select id="fqQSheet"><option value="">全部工作表</option></select>' +
+          '<select id="fqQSection"><option value="">全部分节</option></select>' +
+        '</div>' +
+      '</div>' +
+      '<div class="fq-stats" id="fqStats"></div>' +
+      '<div class="fq-list" id="fqResult"></div>' +
+      '<div class="fq-pager" id="fqPager"></div>' +
+    '</div>';
+  $('#fqMoreBtn').onclick = fqOpenMore;
+  $('#fqActAdd').onclick = fqOpenAdd;
+  $('#fqActEdit').onclick = fqOpenEditPick;
+  $('#fqQKw').value = fq.kw || '';
+  $('#fqQKw').addEventListener('input', fqOnKwInput);
+  $('#fqQKw').addEventListener('keydown', function(e){
+    if(e.key === 'Enter'){ if(fq.timer) clearTimeout(fq.timer); fqSearch(1); }
+  });
+  $('#fqKwClear').onclick = function(){
+    $('#fqQKw').value = ''; fq.kw = ''; this.style.display = 'none';
+    fq.searched = false; fq.page = 1; fqRenderIdle(); $('#fqQKw').focus();
+  };
+  $('#fqQSheet').addEventListener('change', function(){ fqFillSections(); fqSearch(1); });
+  $('#fqQSection').addEventListener('change', function(){ fqSearch(1); });
+  if(fq.kw && $('#fqKwClear')) $('#fqKwClear').style.display = '';
+  fqInit();
+}
+async function fqInit(){
+  try { fq.meta = await fqGet('meta'); } catch(e){ fq.meta = null; }
+  fqFillFilters();
+  // 首屏不查询：搜索框无输入时列表保持为空，只有用户触发搜索后才加载明细
+  if(fq.searched) await fqDoQuery(fq.page || 1);
+  else fqRenderIdle();
+}
+// 工作表显示序号：取库内清单 sheet_idx（＝源表 10 张表的原始次序）+1。
+// 只改「显示名」，DB 存储值、库内导出模板 BLOB 与真实源表文件都不动。
+function fqSheetLabel(idx, name){
+  const n = (typeof idx === 'number' && idx >= 0) ? (idx + 1) + ' ' : '';
+  return n + (name || '');
+}
+function fqSheetOptions(sel){
+  const list = (fq.meta && fq.meta.sheets) ? fq.meta.sheets : [];
+  return '<option value="">请选择工作表</option>' + list.map(function(s){
+    return '<option value="' + esc(s.name) + '"' + (s.name === sel ? ' selected' : '') + '>' + esc(fqSheetLabel(s.idx, s.name)) + '（' + (s.count || 0) + ' 条）</option>';
+  }).join('');
+}
+function fqSectionOptions(sheet, sel){
+  const all = (fq.meta && fq.meta.sections) ? fq.meta.sections : [];
+  let list = all;
+  if(sheet) list = all.filter(function(x){ return x.sheet === sheet; });
+  if(!list.length) return '<option value="1">1 号架子</option><option value="2">2 号架子</option><option value="3">3 号架子</option>';
+  const seen = {}, uniq = [];
+  list.forEach(function(x){ if(!seen[x.section]){ seen[x.section] = 1; uniq.push(x); } });
+  uniq.sort(function(a,b){ return a.section - b.section; });
+  return '<option value="">请选择架子分节</option>' + uniq.map(function(x){
+    return '<option value="' + x.section + '"' + (String(x.section) === String(sel) ? ' selected' : '') + '>' + esc(x.title || (x.section + ' 号架子')) + '</option>';
+  }).join('');
+}
+function fqFillFilters(){
+  const sh = $('#fqQSheet'); if(!sh) return;
+  const keep = sh.value;
+  sh.innerHTML = '<option value="">全部工作表</option>' + ((fq.meta && fq.meta.sheets) ? fq.meta.sheets.map(function(s){
+    return '<option value="' + esc(s.name) + '">' + esc(fqSheetLabel(s.idx, s.name)) + '（' + (s.count || 0) + ' 条）</option>';
+  }).join('') : '');
+  sh.value = keep;
+  fqFillSections();
+}
+function fqFillSections(){
+  const el = $('#fqQSection'); if(!el) return;
+  const keep = el.value, sheet = $('#fqQSheet') ? $('#fqQSheet').value : '';
+  const all = (fq.meta && fq.meta.sections) ? fq.meta.sections : [];
+  const rows = sheet ? all.filter(function(x){ return x.sheet === sheet; }) : all;
+  const seen = {}, uniq = [];
+  rows.forEach(function(x){ if(!seen[x.section]){ seen[x.section] = 1; uniq.push(x); } });
+  uniq.sort(function(a,b){ return a.section - b.section; });
+  el.innerHTML = '<option value="">全部分节</option>' + (uniq.length ? uniq.map(function(x){
+    return '<option value="' + x.section + '">' + (sheet ? esc(x.title || (x.section + ' 号架子')) : esc(x.section + ' 号架子')) + '</option>';
+  }).join('') : '<option value="1">1 号架子</option><option value="2">2 号架子</option><option value="3">3 号架子</option>');
+  el.value = keep;
+}
+
+// ---------- 查询 / 渲染 ----------
+async function fqDoQuery(page){
+  if(!fq.searched){ fqRenderIdle(); return; }   // 未触发搜索前不加载任何明细
+  if(page) fq.page = page;
+  const box = $('#fqResult');
+  if(box) box.innerHTML = '<div class="empty"><span class="spinner"></span> 查询中…</div>';
+  const p = new URLSearchParams();
+  const kw = (fq.kw || '').trim();
+  if(kw) p.set('kw', kw);   // 统一搜索词：后端按「序号 OR 型号」一次命中，无需切换类型
+  if($('#fqQSheet') && $('#fqQSheet').value) p.set('sheet', $('#fqQSheet').value);
+  if($('#fqQSection') && $('#fqQSection').value) p.set('section', $('#fqQSection').value);
+  p.set('page', fq.page); p.set('size', fq.size);
+  try {
+    const r = await fqGet('query?' + p.toString());
+    fq.total = r.total || 0; fq.items = r.items || []; fq.page = r.page || fq.page;
+    fqRenderTool(); fqRenderResult();
+  } catch(e){ if(box) box.innerHTML = '<div class="empty">' + esc(e.message || e) + '</div>'; }
+}
+function fqRenderTool(){
+  const pages = Math.max(1, Math.ceil(fq.total / fq.size));
+  const meta = fq.meta || {};
+  const st = $('#fqStats');
+  if(st){
+    const kw = (fq.kw || '').trim();
+    st.innerHTML = '共匹配 <b>' + fq.total + '</b> 条 · 第 ' + fq.page + '/' + pages + ' 页' +
+      (kw ? ' <span class="fq-kw-tag">关键词：' + esc(kw) + '</span>' : '');
+    if(meta.importedAt) st.title = '数据导入于 ' + String(meta.importedAt).slice(0,19).replace('T',' ');
+  }
+  const tot = $('#fqTotal'); if(tot) tot.textContent = (meta.total || fq.total || '—');
+  const pg = $('#fqPager'); if(!pg) return;
+  pg.innerHTML =
+    '<button class="btn ghost" id="fqPrev"' + (fq.page <= 1 ? ' disabled' : '') + '>← 上一页</button>' +
+    '<span>' + fq.page + ' / ' + pages + '</span>' +
+    '<button class="btn ghost" id="fqNext"' + (fq.page >= pages ? ' disabled' : '') + '>下一页 →</button>';
+  $('#fqPrev').onclick = function(){ if(fq.page > 1) fqDoQuery(fq.page - 1); };
+  $('#fqNext').onclick = function(){ if(fq.page < pages) fqDoQuery(fq.page + 1); };
+}
+function fqRenderResult(){
+  const el = $('#fqResult'); if(!el) return;
+  if(!fq.items.length){ el.innerHTML = '<div class="empty">未找到匹配记录，换个关键词试试</div>'; return; }
+  const kw = (fq.kw || '').trim();
+  let html = '', lastGroup = '';
+  fq.items.forEach(function(it){
+    const g = it.sheetIdx + '|' + it.section;
+    const section = it.sectionTitle || (it.section + ' 号架子');
+    if(g !== lastGroup){
+      lastGroup = g;
+      html += '<div class="fq-group">' + esc(fqSheetLabel(it.sheetIdx, it.sheet)) + ' · ' + esc(section) + '</div>';
+    }
+    html += '<div class="fq-card">' +
+      '<div class="fq-card-main">' +
+        '<div class="fq-serial">' + fqHl(it.seq, kw) + '</div>' +
+        '<div class="fq-model">' + (it.model ? fqHl(it.model, kw) : '<span class="fq-muted">（未登记型号）</span>') + '</div>' +
+        '<div class="fq-loc">📍 ' + esc(fqSheetLabel(it.sheetIdx, it.sheet) + ' · ' + section + ' · 第 ' + it.group + ' 组') + '</div>' +
+      '</div>' +
+    '</div>';
+  });
+  el.innerHTML = html;
+}
+
+// ---------- 导出 ----------
+async function fqDoExport(){
+  const url = fqAPI('export');
+  try {
+    toast('正在按台账版式生成 Excel…');
+    const r = await fetch(url);
+    if(!r.ok){
+      let msg = 'HTTP ' + r.status;
+      try { const j = await r.json(); if(j && j.error) msg = j.error; } catch(e) {}
+      throw new Error(msg);
+    }
+    const blob = await r.blob();
+    if(!blob || !blob.size) throw new Error('服务端返回空文件');
+    let fn = '', cd = '';
+    try { cd = r.headers.get('Content-Disposition') || ''; } catch(e) {}
+    const m = cd.match(/filename\*\s*=\s*UTF-8''([^;]+)/i);
+    if(m && m[1]){ try { fn = decodeURIComponent(m[1]); } catch(e) { fn = m[1]; } }
+    if(!fn) fn = '夹具台账_' + new Date().toISOString().slice(0,10).replace(/-/g,'') + '.xlsx';
+    const objUrl = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = objUrl; a.download = fn; a.style.display = 'none';
+    document.body.appendChild(a); a.click();
+    setTimeout(function(){ try { URL.revokeObjectURL(objUrl); } catch(e) {} try { a.remove(); } catch(e) {} }, 3000);
+    toast('已导出：' + fn);
+  } catch(e){ fqErr(e); try { window.open(url, '_blank'); } catch(e2) {} }
+}
+
+// ---------- 二维码 ----------
+async function fqOpenQr(){
+  let info = { fixedUrl:'', liveUrl:'' };
+  try { info = await fqGet('qr/info'); } catch(e) {}
+  const body =
+    '<div style="font-size:13px;line-height:1.7;opacity:.85;margin-bottom:10px;">手机与电脑在同一 WiFi 时，扫描下方二维码可直接打开夹具查询页。</div>' +
+    '<div style="display:flex;gap:12px;flex-wrap:wrap;justify-content:center;">' +
+      '<div style="text-align:center;"><div style="font-weight:700;margin-bottom:6px;">固定码（打印张贴）</div>' +
+        '<img src="' + fqAPI('qr?mode=fixed') + '" alt="固定二维码" style="width:190px;height:190px;background:#fff;border-radius:8px;" />' +
+        '<a class="btn sm ghost" style="display:inline-block;margin-top:8px;text-decoration:none;" href="' + fqAPI('qr?mode=fixed&dl=1') + '" download>下载</a></div>' +
+      '<div style="text-align:center;"><div style="font-weight:700;margin-bottom:6px;">实时码（跟随当前 IP）</div>' +
+        '<img src="' + fqAPI('qr?mode=live') + '" alt="实时二维码" style="width:190px;height:190px;background:#fff;border-radius:8px;" />' +
+        '<a class="btn sm ghost" style="display:inline-block;margin-top:8px;text-decoration:none;" href="' + fqAPI('qr?mode=live&dl=1') + '" download>下载</a></div>' +
+    '</div>' +
+    '<div style="margin-top:12px;font-size:12px;word-break:break-all;opacity:.8;">固定地址：' + esc(info.fixedUrl || '') + '<br/>实时地址：' + esc(info.liveUrl || '') + '</div>' +
+    '<div style="margin-top:8px;font-size:12px;opacity:.7;">若服务器 IP 变化，只需修改配置中的 QrBaseUrl 并重新生成固定码，代码无需改动。</div>';
+  fqOverlay('ov-fq-qr', '夹具查询 · 二维码', body, { swipeDismiss:'down' });
+}
+
+// ---------- 新增 / 修改 / 删除 ----------
+function fqFormHtml(it){
+  const isEdit = !!it;
+  const sheet = isEdit ? it.sheet : '';
+  const body =
+    '<label class="fld">序号</label>' +
+    '<input id="fqFSeq" style="' + FQ_INPUT + '" value="' + esc(isEdit ? it.seq : '') + '" placeholder="如 1001 / 0001（带前导零自动按文本保存）" autocomplete="off" />' +
+    // 序号类型由服务端按序号文本自动推导（前导零/非数字→文本，其余→数值），不再要求用户重复选择。
+    '<label class="fld" style="margin-top:8px;">型号</label>' +
+    '<input id="fqFModel" style="' + FQ_INPUT + '" value="' + esc(isEdit ? it.model : '') + '" placeholder="型号，内部空格会原样保留" autocomplete="off" />' +
+    (isEdit ? '' :
+      '<label class="fld" style="margin-top:8px;">工作表</label>' +
+      '<select id="fqFSheet" style="' + FQ_INPUT + '">' + fqSheetOptions(sheet) + '</select>' +
+      '<label class="fld" style="margin-top:8px;">架子分节</label>' +
+      '<select id="fqFSection" style="' + FQ_INPUT + '">' + fqSectionOptions('', '') + '</select>') +
+    '<div id="fqFMsg" style="color:#dc2626;font-size:13px;min-height:18px;margin-top:6px;"></div>' +
+    '<div style="display:flex;gap:8px;margin-top:6px;">' +
+      '<button class="btn" id="fqFOk">' + (isEdit ? '保存修改' : '确认新增') + '</button>' +
+      '<button class="btn ghost" onclick="fqCancel(\'' + (isEdit ? 'ov-fq-edit' : 'ov-fq-add') + '\')">取消</button></div>' +
+    // 删除并入编辑页：编辑已有记录时可在同一页面直接删除
+    (isEdit ? '<button class="btn ghost" id="fqFDel" style="width:100%;margin-top:8px;color:#dc2626;border-color:rgba(220,38,38,.45);">删除该记录</button>' : '');
+  return body;
+}
+function fqOpenAdd(){
+  fq.formDirty = false;
+  const ov = fqOverlay('ov-fq-add', '新增夹具记录', fqFormHtml(null), { onBeforeClose: fqGuard(), swipeDismiss:'down' });
+  fqBindDirty(ov);
+  const sh = document.querySelector('#fqFSheet');
+  if(sh) sh.onchange = function(){
+    const sec = document.querySelector('#fqFSection');
+    if(sec) sec.innerHTML = fqSectionOptions(sh.value, '');
+  };
+  document.querySelector('#fqFOk').onclick = fqDoAdd;
+}
+async function fqDoAdd(){
+  const body = {
+    sheet: (document.querySelector('#fqFSheet') || {}).value || '',
+    section: parseInt((document.querySelector('#fqFSection') || {}).value || '0', 10),
+    seq: (document.querySelector('#fqFSeq') || {}).value || '',
+    model: (document.querySelector('#fqFModel') || {}).value || ''
+  };
+  const msg = document.querySelector('#fqFMsg');
+  if(!body.sheet || !body.section){ if(msg) msg.textContent = '请选择工作表与架子分节'; return; }
+  if(!body.seq){ if(msg) msg.textContent = '请填写序号'; return; }
+  try {
+    const r = await fqPost('add', body);
+    // 同序号且原记录已有内容：后端未写库，先弹模块自有的替换确认，用户决定前不覆盖
+    if(r && r.needConfirm){ fqAskReplace(r.existing || {}, body); return; }
+    fq.formDirty = false; _ovRequestClose('ov-fq-add');
+    toast(r && r.filled ? '已写入空白记录' : '已新增记录'); await fqRefetch();
+  } catch(e){
+    if(msg) msg.textContent = (e && e.message) ? e.message : '新增失败';
+    fq.formDirty = false;
+  }
+}
+// ---------- 重复序号：替换确认（模块自有弹层，不复用平台级弹层） ----------
+function fqAskReplace(exist, body){
+  const box = 'margin-top:10px;padding:10px;border-radius:10px;background:rgba(127,127,127,.12);font-size:13px;line-height:1.7;white-space:pre-wrap;';
+  const html = '<div style="font-size:14px;line-height:1.7;">系统中已有相同序号 <b>' + esc(exist.seq || '') + '</b> 的记录，且该记录已填写内容。<br/>是否用本次录入的内容<b>替换原记录</b>？</div>' +
+    '<div style="' + box + '">【原记录（将被覆盖）】<br/>序号：' + esc(exist.seq || '') + '<br/>型号：' + esc(exist.model || '') +
+      '<br/>位置：' + esc(exist.sheet || '') + ' · 第 ' + esc(exist.section || '') + ' 分节</div>' +
+    '<div style="' + box + '">【本次录入】<br/>序号：' + esc(body.seq || '') + '<br/>型号：' + esc(body.model || '') + '</div>' +
+    '<div style="color:#dc2626;font-size:13px;margin-top:8px;">取消则不会写入任何内容，原记录保持不变。</div>' +
+    '<div style="display:flex;gap:8px;margin-top:12px;">' +
+      '<button class="btn" id="fqRepOk" style="background:#dc2626;border:none;color:#fff;">确认替换</button>' +
+      '<button class="btn ghost" id="fqRepCancel">取消</button></div>';
+  fqOverlay('ov-fq-replace', '替换确认', html, { swipeDismiss:'down' });
+  document.querySelector('#fqRepOk').onclick = function(){ fqDoReplace(exist, body); };
+  document.querySelector('#fqRepCancel').onclick = function(){
+    _ovRequestClose('ov-fq-replace');
+    toast('已取消替换，原记录保持不变');   // 不调用任何写端点，新增表单仍保留可继续修改
+  };
+}
+async function fqDoReplace(exist, body){
+  try {
+    // 复用既有 /update 流程（乐观锁 rev + change_log），仅在用户明确确认后才覆盖
+    await fqPost('update', { uid: exist.uid, rev: exist.rev, seq: body.seq, model: body.model });
+    fq.formDirty = false;
+    _ovRequestClose('ov-fq-replace'); _ovRequestClose('ov-fq-add');
+    toast('已替换原记录'); await fqRefetch();
+  } catch(e){ fqErr(e); }
+}
+// 「编辑记录」入口：按序号/型号定位一条记录再编辑，不依赖列表是否已搜索
+function fqOpenEditPick(){
+  fq.formDirty = false;
+  const body =
+    '<div style="font-size:13px;line-height:1.7;opacity:.85;margin-bottom:10px;">按序号或型号定位记录后直接修改；也可先在首页搜索结果里点「修改」。</div>' +
+    '<div style="display:flex;gap:8px;">' +
+      '<input id="fqPickKw" style="' + FQ_INPUT + '" placeholder="序号或型号，如 1001 / 成品测试架" autocomplete="off" />' +
+      '<button class="btn" id="fqPickGo" style="flex:none;width:auto;padding:0 14px;">查询</button>' +
+    '</div>' +
+    '<div id="fqPickMsg" style="color:#dc2626;font-size:13px;min-height:18px;margin-top:6px;"></div>' +
+    '<div id="fqPickList" style="margin-top:2px;"></div>';
+  fqOverlay('ov-fq-pick', '编辑记录', body, { swipeDismiss:'down' });
+  const inp = document.querySelector('#fqPickKw');
+  document.querySelector('#fqPickGo').onclick = fqDoPick;
+  if(inp){
+    inp.focus();
+    inp.addEventListener('keydown', function(e){ if(e.key === 'Enter') fqDoPick(); });
+  }
+}
+async function fqDoPick(){
+  const kw = ((document.querySelector('#fqPickKw') || {}).value || '').trim();
+  const msg = document.querySelector('#fqPickMsg');
+  const box = document.querySelector('#fqPickList');
+  if(!kw){ if(msg) msg.textContent = '请输入序号或型号'; return; }
+  if(msg) msg.textContent = '';
+  if(box) box.innerHTML = '<div class="empty"><span class="spinner"></span> 查询中…</div>';
+  try {
+    const p = new URLSearchParams();
+    p.set('kw', kw); p.set('page', '1'); p.set('size', '20');
+    const r = await fqGet('query?' + p.toString());
+    fq.pickItems = r.items || [];
+    if(!box) return;
+    if(!fq.pickItems.length){ box.innerHTML = '<div class="empty">没有找到匹配记录</div>'; return; }
+    box.innerHTML = '<div class="fq-menu-grid">' + fq.pickItems.map(function(it){
+      return '<button type="button" class="fq-mi" onclick="fqPickEdit(\'' + esc(it.uid) + '\')">' +
+        '<span style="flex:none;font-weight:750;color:var(--pri,#2c6feb);font-size:15px;">' + esc(it.seq) + '</span>' +
+        '<span style="flex:1;min-width:0;text-align:left;white-space:pre-wrap;word-break:break-all;">' + esc(it.model || '（未登记型号）') + '</span>' +
+        '<span style="flex:none;font-size:11px;color:var(--sub,#6b7a8a);">' + esc(fqSheetLabel(it.sheetIdx, it.sheet)) + ' · ' + esc(it.section) + '架</span>' +
+        '</button>';
+    }).join('') + '</div>';
+  } catch(e){
+    if(box) box.innerHTML = '<div class="empty">' + esc(e.message || e) + '</div>';
+  }
+}
+function fqPickEdit(uid){
+  const it = fq.pickItems.find(function(x){ return x.uid === uid; });
+  if(!it){ toast('记录已变化，请重新查询'); return; }
+  _ovRequestClose('ov-fq-pick');
+  setTimeout(function(){ fqOpenEdit(it); }, 0);
+}
+function fqOpenEdit(rec){
+  if(!rec){ toast('记录已变化，请重新查询'); return; }
+  fq.formDirty = false;
+  const ov = fqOverlay('ov-fq-edit', '修改夹具记录', fqFormHtml(rec), { onBeforeClose: fqGuard(), swipeDismiss:'down' });
+  fqBindDirty(ov);
+  document.querySelector('#fqFOk').onclick = function(){ fqDoUpdate(rec); };
+  const del = document.querySelector('#fqFDel');
+  if(del) del.onclick = function(){ fqAskDelete(rec); };
+}
+async function fqDoUpdate(it){
+  const body = {
+    uid: it.uid, rev: it.rev,
+    seq: (document.querySelector('#fqFSeq') || {}).value || '',
+    model: (document.querySelector('#fqFModel') || {}).value || ''
+  };
+  const msg = document.querySelector('#fqFMsg');
+  if(!body.seq){ if(msg) msg.textContent = '请填写序号'; return; }
+  try {
+    await fqPost('update', body);
+    fq.formDirty = false; _ovRequestClose('ov-fq-edit');
+    toast('已保存修改'); await fqRefetch();
+  } catch(e){
+    if(msg) msg.textContent = (e && e.message) ? e.message : '保存失败';
+    fq.formDirty = false;
+    if((e.message || '').indexOf('已被其他人修改') >= 0) await fqRefetch();
+  }
+}
+// 删除：仅从「编辑记录」页发起（搜索结果只展示详情，不再有行内操作入口）
+function fqAskDelete(rec){
+  if(!rec){ toast('记录已变化，请重新查询'); return; }
+  const body = '<div style="font-size:14px;line-height:1.7;">确定删除这条记录吗？删除后该位置在导出的台账中留空，可被后续新增复用。</div>' +
+    '<div style="margin-top:10px;padding:10px;border-radius:10px;background:rgba(127,127,127,.12);font-size:13px;">序号：' + esc(rec.seq || '') + '<br/>型号：<span style="white-space:pre-wrap;">' + esc(rec.model || '') + '</span>' +
+    '<br/>位置：' + esc(fqSheetLabel(rec.sheetIdx, rec.sheet)) + ' · 第 ' + esc(rec.section || '') + ' 分节</div>' +
+    '<div style="display:flex;gap:8px;margin-top:12px;"><button class="btn" id="fqDelOk" style="background:#dc2626;border:none;color:#fff;">确认删除</button>' +
+    '<button class="btn ghost" onclick="_ovRequestClose(\'ov-fq-delete\')">取消</button></div>';
+  fqOverlay('ov-fq-delete', '删除确认', body, { swipeDismiss:'down' });
+  document.querySelector('#fqDelOk').onclick = function(){ fqDoDelete(rec); };
+}
+async function fqDoDelete(rec){
+  try {
+    await fqPost('delete', { uid: rec.uid, rev: rec.rev });
+    fq.formDirty = false;                                  // 已删除，脏守卫不再拦关闭
+    _ovRequestClose('ov-fq-delete');
+    if(document.querySelector('#fqFSeq')) _ovRequestClose('ov-fq-edit');   // 从编辑页发起时一并关闭
+    toast('已删除记录'); await fqRefetch();
+  } catch(e){ fqErr(e); }
+}
+// ==================== 夹具查询模块结束 ====================
+
 // ---- 启动 ----
 loadModules(); loadNet();
 // 深链接支持：?mod=defecthistory&model=YCWA15NCWQ&month=2026-03 直达查询（可分享/可被自动化测试）
