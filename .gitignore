@@ -36,9 +36,16 @@ temp_*.json
 
 # 残留垃圾文件（0 字节 Windows 保留名，无法被 git stat）
 /src/Platform/nul
+/nul
 
 # 已删除文件备份（切勿入库）
 _deleted_*/
+
+# 历史快照 / 临时调试副本（index.html 旧版备份、探针日志、harness 脚本；可能含旧示例，切勿入库）
+index.html.bak*
+*.bak_*
+.tmp_ov_harness.js
+src/Platform/Modules/DefectHistory/_probe_record_image.log
 
 # natapp 第三方隧道客户端（含运行态，不入库）
 natapp/
